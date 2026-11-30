@@ -129,6 +129,9 @@ class SessionStore:
         self._check_identity(identity)
         conversation_id = uuid4().hex
         with self._lock:
+            # 在同一把锁内检查与创建，避免多个标签页同时新建突破本人上限。
+            if identity.is_owner and sum(self._same_identity(item.owner, identity) for item in self._items.values()) >= 3:
+                raise ValueError("本人最多保留 3 个会话，请先删除一个旧会话。")
             self._items[conversation_id] = _Conversation(owner=identity)
             self._persist(conversation_id, self._items[conversation_id])
         return conversation_id

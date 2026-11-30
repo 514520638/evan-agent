@@ -15,3 +15,6 @@ description: 为 Evan 的博客编写中文和英文 Markdown 文章，选择现
 网页发布复用当前浏览器的博客管理员登录态。工具提示未登录或过期时，引导本人到同域 /admin 登录，再回到聊天发布。不要在对话中索取密码或 Cookie。
 
 发布工具将双语正文写入 article.content，分隔符为独立段落中的 HTML 注释 evanlink:en。分类对应 article.category_id，标签通过 article_tag 关联 tag。作者 Evan，状态 PUBLISHED。仅凭工具返回的发布链接告知成功。若服务未配置、权限不足或未能核对结果，说明状态并保留草稿，不宣称已经发出。
+
+实际发布时只调用一次 publish_blog，提供双语标题、摘要、分类标签和中文章节提纲；正文由工具先定稿再逐章翻译。已有用户原文或对话中定稿时必须用 source_message_id 指向该消息，必要时以 source_start/source_end 精确标出原稿首尾，不改写或压缩。不要在工具参数里复制双语正文。只有取得发布回执后才报告成功。
+当前指令附带原文时 source_message_id 填 current，并用原稿首尾定位正文；发布上一条助手草稿时填 previous_draft。遇到截断，工具会续写当前节；不要自行改写提纲重发。

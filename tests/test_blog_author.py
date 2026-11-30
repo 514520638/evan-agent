@@ -7,7 +7,7 @@ from unittest.mock import patch
 import httpx
 from langchain_core.messages import HumanMessage
 from evan_agent.auth import AuthContext
-from evan_agent.blog_author import publish_blog, wants_publication, SEPARATOR
+from evan_agent.blog_author import deliver_blog, wants_publication, SEPARATOR
 
 
 class BlogAuthorTests(unittest.TestCase):
@@ -27,8 +27,10 @@ class BlogAuthorTests(unittest.TestCase):
         from langchain_core.messages import AIMessage
         from test_persona import RecordingModel
         from evan_agent.persona import PersonaMiddleware
+        from evan_agent.blog_workflow import make_publish_tool
+        from pathlib import Path
         model = RecordingModel(responses=[AIMessage(content='准备生成')])
-        agent = create_agent(model=model, tools=[publish_blog], middleware=[PersonaMiddleware()], context_schema=AuthContext)
+        agent = create_agent(model=model, tools=[make_publish_tool(model, Path("."))], middleware=[PersonaMiddleware()], context_schema=AuthContext)
         question = HumanMessage(content='写一篇介绍rag原理的博客放到博客文章里面')
         owner = AuthContext('s', 'owner', 'owner', time.monotonic()+60)
         agent.invoke({'messages': [question]}, context=owner)
@@ -42,7 +44,7 @@ class BlogAuthorTests(unittest.TestCase):
         runtime = SimpleNamespace(context=AuthContext.guest(), state={'messages': [turn]})
         args = ('混合检索', 'Hybrid retrieval', '中文摘要', 'Summary', '中文正文', 'English body', 2, [9], runtime)
         with self.assertRaises(PermissionError):
-            publish_blog.func(*args)
+            deliver_blog(*args)
         runtime.context = AuthContext('s', 'owner', 'owner', time.monotonic()+60)
         articles = []
         def respond(request):
@@ -58,7 +60,40 @@ class BlogAuthorTests(unittest.TestCase):
             return httpx.Response(200, json=articles[0]) if articles else httpx.Response(404)
         client = httpx.Client
         with patch.dict('os.environ', {'BLOG_ADMIN_USERNAME':'test','BLOG_ADMIN_PASSWORD':'test'}), patch('evan_agent.blog_author.httpx.Client', side_effect=lambda **kw: client(transport=httpx.MockTransport(respond),**kw)):
-            self.assertEqual(publish_blog.func(*args)['status'], 'published')
-            self.assertEqual(publish_blog.func(*args)['status'], 'already_published')
+            self.assertEqual(deliver_blog(*args)['status'], 'published')
+            self.assertEqual(deliver_blog(*args)['status'], 'already_published')
             self.assertEqual(len(articles), 1)
             self.assertEqual(articles[0]['content'], '中文正文'+SEPARATOR+'English body')
+
+class ChapterWorkflowTests(unittest.TestCase):
+    def test_truncated_translation_resumes_without_rewriting_chinese_or_posting_twice(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage
+        from evan_agent.blog_workflow import make_publish_tool
+
+        source = '## 一\n原文\n\n## 二\n```python\n# 代码内的标题\n```'
+        turn = HumanMessage(content='发布博客：'+source, id='first')
+        ctx = AuthContext('s','owner','owner',time.monotonic()+60,conversation_id='chat')
+        runtime = SimpleNamespace(context=ctx,state={'messages':[turn]})
+        def reply(body, reason='end_turn'):
+            return AIMessage(content=body,response_metadata={'stop_reason':reason})
+        end = '<!-- SECTION_COMPLETE -->'
+        writer = Mock()
+        writer.bind.return_value.invoke.side_effect = [
+            reply('First'+end),reply('partial','max_tokens'),TimeoutError(),
+            reply('Second','max_tokens'),reply(' part'+end)]
+        with TemporaryDirectory() as tmp, patch('evan_agent.blog_workflow.deliver_blog',return_value={'status':'published','url':'test'}) as send:
+            def run():
+                tool = make_publish_tool(writer,Path(tmp))
+                return tool.func('标题','Title','摘要','Intro',[],1,[2],runtime,'current','## 一')
+            self.assertIn('error',run())
+            send.assert_not_called()
+            runtime.state['messages']=[HumanMessage(content=turn.content,id='resend')]
+            self.assertEqual(run()['status'],'published')
+            self.assertEqual(run()['status'],'published')
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[4], source)
+            self.assertEqual(send.call_args.args[5], 'First\n\nSecond part')
+            self.assertEqual(writer.bind.return_value.invoke.call_count,5)

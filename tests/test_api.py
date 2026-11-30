@@ -137,7 +137,9 @@ class ApiTests(unittest.TestCase):
         """验证 Cookie 穿过真实 SSE 和工具执行线程，不进入响应和聊天历史。"""
         import httpx
         from evan_agent.auth import AuthContext
-        from evan_agent.blog_author import BLOG_COOKIE, publish_blog
+        from evan_agent.blog_author import BLOG_COOKIE
+        from evan_agent.blog_workflow import make_publish_tool
+        from unittest.mock import Mock
         from evan_agent.persona import PersonaMiddleware
         self.login()
         bridge = patch('evan_agent.blog_identity.BlogIdentity.resolve', return_value=self.service.auth.login('test-password-only'))
@@ -145,10 +147,15 @@ class ApiTests(unittest.TestCase):
         self.client.cookies.set(BLOG_COOKIE, 'sample-admin-session')
         chat = self.chat()
         args = dict(title='标题', title_en='Title', excerpt='摘要', excerpt_en='About',
-                    markdown='正文', markdown_en='Body', category_id=2, tag_ids=[9])
+                    headings=['测试'], category_id=2, tag_ids=[9])
         model = StreamingToolModel(responses=[
             AIMessage(content='', tool_calls=[dict(name='publish_blog', args=args, id='post', type='tool_call')]),
             AIMessage(content='发布完成。')])
+        writer = Mock()
+        writer.bind.return_value.invoke.side_effect = [
+            AIMessage(content=text+'<!-- SECTION_COMPLETE -->',response_metadata={'stop_reason':'end_turn'})
+            for text in ['正文','Body']]
+        publish_blog = make_publish_tool(writer, self.service.knowledge.path.parent)
         self.service._agent = create_agent(model=model, tools=[publish_blog], middleware=[PersonaMiddleware()],
                                           context_schema=AuthContext, checkpointer=self.service.sessions.checkpointer)
         posts = []

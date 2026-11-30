@@ -63,10 +63,9 @@ def blog_taxonomy(runtime: ToolRuntime[AuthContext]) -> dict:
         return {'error': '无法获取博客分类和标签，请稍后再试。'}
 
 
-@tool
-def publish_blog(title: str, title_en: str, excerpt: str, excerpt_en: str,
+def deliver_blog(title: str, title_en: str, excerpt: str, excerpt_en: str,
                  markdown: str, markdown_en: str, category_id: int, tag_ids: list[int],
-                 runtime: ToolRuntime[AuthContext]) -> dict:
+                 runtime: ToolRuntime[AuthContext], *, draft_slug=None) -> dict:
     """发布一篇双语博客，只允许主人在本轮使用“发布博客：主题”或“/publish 主题”。"""
     require_owner(runtime.context)
     turn = user_turn(runtime.state['messages'])
@@ -83,10 +82,10 @@ def publish_blog(title: str, title_en: str, excerpt: str, excerpt_en: str,
     if not cookie and not (username and password):
         return {'error': '请在同一域名和浏览器登录博客管理页 /admin，再回到聊天发送发布指令。草稿可继续使用。'}
     # 同一用户消息固定一个 slug，断线或工具重试时先检查已有文章。
-    slug = 'evan-note-' + sha256(turn.id.encode()).hexdigest()[:24]
+    slug = draft_slug or 'evan-note-' + sha256(turn.id.encode()).hexdigest()[:24]
     url = SITE + '/blog/' + slug
     payload = dict(slug=slug, title=title, titleEn=title_en, excerpt=excerpt, excerptEn=excerpt_en,
-                   content=markdown.strip() + SEPARATOR + markdown_en.strip(), categoryId=category_id,
+                   content=markdown + SEPARATOR + markdown_en, categoryId=category_id,
                    tagIds=sorted(set(tag_ids)), author='Evan', status='PUBLISHED', featured=False)
     try:
         with publishing, httpx.Client(base_url=SITE, timeout=20) as client:

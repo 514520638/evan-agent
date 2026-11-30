@@ -11,6 +11,8 @@ import os
 from threading import BoundedSemaphore
 from typing import Literal
 
+from langgraph.errors import GraphRecursionError
+
 import anyio
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -58,7 +60,7 @@ class ConversationTitle(BaseModel):
 
 class MessageBody(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    message: str = Field(min_length=1, max_length=12000)
+    message: str = Field(min_length=1)
     image_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
 
 
@@ -258,8 +260,6 @@ def create_app(service=None):
     @app.post(PREFIX + '/conversations')
     def create_conversation(request: Request):
         user = identity(request)
-        if len(service.sessions.list_for(user)) >= 20:
-            raise HTTPException(429, '每个登录会话最多创建 20 段聊天。')
         return {'conversation_id': service.sessions.create(user)}
 
     @app.get(PREFIX + '/conversations')
@@ -344,7 +344,14 @@ def create_app(service=None):
             except Exception as error:
                 code = 'unauthorized' if isinstance(error, PermissionError) else 'conflict' if isinstance(error, SessionBusyError) else 'agent_error'
                 # 不把服务端堆栈、模型异常原文或密钥发送到浏览器。
-                yield encode({'type': 'error', 'code': code, 'message': '请求未完成，请检查身份或待审批事项后重试。'})
+                detail = '请求未完成，请检查身份或待审批事项后重试。'
+                description = str(error).lower()
+                if getattr(error, 'status_code', None) == 413 or any(term in description for term in
+                        ('context length', 'context window', 'input is too long', 'prompt is too long', 'maximum context', '上下文长度')):
+                    code, detail = 'context_limit', '内容超过模型上下文容量。请拆成几段分析；如果已有较长对话，也可以新开会话。'
+                elif isinstance(error, GraphRecursionError):
+                    code, detail = 'step_limit', '本轮已达到处理步数上限。请缩小分析范围后继续。'
+                yield encode({'type': 'error', 'code': code, 'message': detail})
             finally:
                 # 断流时关闭生成器，释放 busy 标记与非审批 checkpoint。
                 with anyio.CancelScope(shield=True):
