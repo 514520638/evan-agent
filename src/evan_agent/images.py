@@ -117,15 +117,26 @@ def build_image_tools(store):
             image_capacity.release()
 
     @tool
-    def generate_image(prompt: str, runtime: ToolRuntime[AuthContext]) -> dict:
-        """用户明确要求画图、生成图片时调用。每次生成一张，返回可在 Markdown 中展示的图片链接。"""
+    def generate_image(prompt: str, runtime: ToolRuntime[AuthContext], reference_image_id: str = "") -> dict:
+        """用户明确要求画图或修改已上传图片时调用。编辑时提供当前会话的 reference_image_id。"""
         if not image_capacity.acquire(blocking=False):
             return {'error': '图片服务正在处理其他请求，请稍后重试。'}
         try:
             store.sessions.history(runtime.context, runtime.context.conversation_id)
-            data = provider_request('/v1/image_generation', {'model': 'image-01',
-                'prompt': prompt[:1500], 'aspect_ratio': '1:1', 'n': 1, 'response_format': 'base64'}, 12 * 1024 * 1024)
-            encoded = data['data']['image_base64'][0]
+            endpoint = '/v1/images/generations'
+            payload = {
+                'model': os.getenv('MINIMAX_IMAGE_MODEL', 'MiniMax-H3-Image'),
+                'prompt': prompt[:32000], 'aspect_ratio': '1:1', 'area': '1K',
+                'output_format': 'jpeg', 'n': 1, 'response_format': 'b64_json',
+            }
+            if reference_image_id:
+                # 上传 ID 必须属于当前身份和会话，再交给远端模型编辑。
+                path, mime = store.get(runtime.context, runtime.context.conversation_id, reference_image_id)
+                encoded_ref = base64.b64encode(path.read_bytes()).decode()
+                payload['images'] = [{'image_url': f'data:{mime};base64,{encoded_ref}'}]
+                endpoint = '/v1/images/edits'
+            data = provider_request(endpoint, payload, 12 * 1024 * 1024)
+            encoded = data['data'][0]['b64_json']
             content = base64.b64decode(encoded, validate=True)
             return store.save(runtime.context, runtime.context.conversation_id, content)
         except (httpx.HTTPError, ValueError, LookupError, OSError, KeyError, IndexError, Image.DecompressionBombError):

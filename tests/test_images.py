@@ -24,7 +24,7 @@ class ImageTests(unittest.TestCase):
             image = BytesIO()
             Image.new('RGB', (100,100), 'blue').save(image, format='PNG')
             tools = build_image_tools(store)
-            with patch('evan_agent.images.provider_request', return_value={'data': {'image_base64': [base64.b64encode(image.getvalue()).decode()]}}):
+            with patch('evan_agent.images.provider_request', return_value={'data': [{'b64_json': base64.b64encode(image.getvalue()).decode()}]}):
                 result = tools[1].func('画蓝色方块', runtime)
             path, mime = store.get(user, conversation, result['id'])
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
