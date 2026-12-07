@@ -62,7 +62,7 @@ def main() -> None:
 
     service = AgentService(auth=auth_store, knowledge=knowledge, sessions=sessions)
     agent = service.agent
-    model_name = (os.getenv("MODEL") or "MiniMax-M3.1-Flash").strip()
+    model_name = (os.getenv("MODEL") or "MiniMax-M4").strip()
 
     # 完整消息历史由 SessionStore 按聊天 ID 保存，不再共用一个列表。
     print(f"Evan Agent 已启动（MiniMax / {model_name}）。输入 exit 或 quit 结束对话。")

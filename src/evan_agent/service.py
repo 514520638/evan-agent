@@ -22,7 +22,7 @@ def build_agent(knowledge, sessions):
     key = os.getenv('MINIMAX_API_KEY', '').strip()
     if not key or key == 'your-minimax-key-here':
         raise ValueError('请配置 MINIMAX_API_KEY。')
-    name = (os.getenv('MODEL') or 'MiniMax-M3.1-Flash').strip()
+    name = (os.getenv('MODEL') or 'MiniMax-M4').strip()
     model = ChatAnthropic(model=name, api_key=key,
                           base_url=(os.getenv('MINIMAX_BASE_URL') or 'https://api.minimax.cn/anthropic').strip(),
                           max_tokens=token_budget("AGENT_CHAT_MAX_TOKENS", 4096), timeout=60, max_retries=1)

@@ -22,7 +22,7 @@ cp .env.example .env
 ```dotenv
 MINIMAX_API_KEY=你的MiniMax密钥
 MINIMAX_BASE_URL=https://api.minimax.cn/anthropic
-MODEL=MiniMax-M3.1-Flash
+MODEL=MiniMax-M4
 NO_PROXY=api.minimax.cn,api.minimaxi.com
 ```
 
@@ -54,7 +54,7 @@ evan-agent
 ```
 
 输入 `exit` 或 `quit` 结束对话。模型通过 `.env` 中的 `MODEL` 配置，默认是
-`MiniMax-M3.1-Flash`。使用 `langchain-anthropic` 访问 MiniMax 的 Anthropic
+`MiniMax-M4`。使用 `langchain-anthropic` 访问 MiniMax 的 Anthropic
 兼容接口，认证与地址显式读取 `MINIMAX_API_KEY`、`MINIMAX_BASE_URL`。
 原来的 `OPENAI_API_KEY` 不参与调用。
 
