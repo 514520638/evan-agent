@@ -51,9 +51,7 @@ Dockerfile.code 删除旧 src/evals 后复制新代码，因此删除的源码�
 
 ### 依赖与运行环境升级
 
-依赖文件变化时会在停机前失败，不能跳过校验。需要用根 Dockerfile 在构建机器上生成 linux/amd64 完整镜像，离线传输并 docker load 到服务器。
-从该镜像内读取 /app/uv.lock、/app/pyproject.toml 的 SHA256，按 ci-build-code.sh 中同样算法生成指纹，把镜像标记为 evan-agent-runtime:指纹，然后重新触发发布。
-基础 Python/系统安全更新也需主动重建并替换对应环境标签；此代码发布流程不会自动更新操作系统依赖。
+Actions 使用 uv.lock、pyproject.toml 和 Dockerfile 的摘要标识运行镜像。服务器已有对应镜像时只上传业务代码；缺少时由 runner 构建 linux/amd64 镜像，检查 PDF 和中文 OCR 依赖，压缩上传并校验后导入。运行环境准备和校验均在停止旧服务之前进行。旧工作流的 Re-run 使用旧提交，要通过新提交触发此流程。
 不要删除仍被使用的 runtime 标签。只有依赖/环境升级才需要传输完整镜像。
 
 ### 验收
