@@ -130,7 +130,7 @@ class KnowledgeStore:
         return ProfileEntry(**dict(row))
 
     def list_entries(self, identity: AuthContext, *, category: str | None = None, visibility: str | None = None,
-                     limit: int = 50, offset: int = 0) -> list[ProfileEntry]:
+                     query: str = "", limit: int = 50, offset: int = 0) -> list[ProfileEntry]:
         """分页读取可见资料，按更新时间倒序返回；不允许无限拉取。"""
         if type(limit) is not int or not 1 <= limit <= 200 or type(offset) is not int or offset < 0:
             raise ValueError("limit 须为 1–200 的整数，offset 须为非负整数。")
@@ -138,6 +138,9 @@ class KnowledgeStore:
         if visibility is not None:
             clause += " AND visibility = ?"
             args.append(visibility)
+        if query.strip():
+            clause += " AND (instr(lower(content), lower(?)) > 0 OR instr(lower(category), lower(?)) > 0)"
+            args.extend([query.strip()] * 2)
         if category is not None:
             clause += " AND category = ?"
             args.append(category)

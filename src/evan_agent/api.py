@@ -173,12 +173,14 @@ def create_app(service=None):
         return JSONResponse({'detail': '资料不存在。'}, status_code=404)
 
     @app.get(PREFIX + '/profiles')
-    def profiles(request: Request, offset: int = 0, limit: int = 20, visibility: Literal["public", "private"] | None = None):
+    def profiles(request: Request, offset: int = 0, limit: int = 20, visibility: Literal["public", "private"] | None = None, q: str = ""):
         user = identity(request)
         require_owner(user)
         if not 1 <= limit <= 100 or offset < 0:
             raise HTTPException(400, '分页参数无效。')
-        items = service.knowledge.list_entries(user, visibility=visibility, limit=limit + 1, offset=offset)
+        if len(q)>200:
+            raise HTTPException(400,"搜索词最多 200 字符")
+        items = service.knowledge.list_entries(user, query=q, visibility=visibility, limit=limit + 1, offset=offset)
         return {'items': [asdict(item) for item in items[:limit]], 'has_more': len(items) > limit}
 
     @app.post(PREFIX + '/profiles', status_code=201)
