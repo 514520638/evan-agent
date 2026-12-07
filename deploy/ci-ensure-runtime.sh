@@ -37,8 +37,12 @@ case "$phase" in
     ;;
   import)
     expected=$(docker image inspect --format '{{.Id}}' "$runtime")
-    [[ "$expected" =~ ^sha256:[a-f0-9]{64}$ ]]
-    "${ssh_cmd[@]}" "$server" "set -eo pipefail; cd '$cache'; tar --exclude=.rsync-partial -cf - -- * | docker load; test \"\$(docker image inspect --format '{{.Id}}' '$runtime')\" = '$expected'"
+    # Docker 26 经典存储返回配置摘要，containerd 可能返回镜像清单摘要。
+    config_file=$(jq -er --arg tag "$runtime" '.[] | select(.RepoTags | index($tag)) | .Config' runtime-export/manifest.json)
+    [[ "$config_file" =~ ^(blobs/sha256/[a-f0-9]{64}|[a-f0-9]{64}\.json)$ ]]
+    config_id="sha256:$(sha256sum "runtime-export/$config_file" | cut -d' ' -f1)"
+    [[ "$expected" =~ ^sha256:[a-f0-9]{64}$ && "$config_id" =~ ^sha256:[a-f0-9]{64}$ ]]
+    "${ssh_cmd[@]}" "$server" "set -eo pipefail; cd '$cache'; tar --exclude=.rsync-partial -cf - -- * | docker load; actual=\$(docker image inspect --format '{{.Id}}' '$runtime'); [[ \"\$actual\" == '$expected' || \"\$actual\" == '$config_id' ]]"
     ;;
   *) exit 2 ;;
 esac
