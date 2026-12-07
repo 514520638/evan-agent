@@ -9,16 +9,20 @@ sha=${2:?Commit required}
 stage="$incoming/code"
 mkdir "$stage"
 tar -xzf "$incoming/code.tar.gz" -C "$stage"
-expected=$(sha256sum "$stage/uv.lock" "$stage/pyproject.toml" | awk '{print $1}')
-fingerprint=$(cd "$stage" && sha256sum uv.lock pyproject.toml Dockerfile | sha256sum | cut -d' ' -f1)
-runtime="evan-agent-runtime:$fingerprint"
-base=$runtime
-docker image inspect "$base" >/dev/null
-actual=$(docker run --rm --network none --memory 64m --entrypoint sha256sum "$base" /app/uv.lock /app/pyproject.toml | awk '{print $1}')
-if [[ "$actual" != "$expected" ]]; then
-  echo 'Runtime dependencies differ. Provision a matching runtime image before publishing; current service was not changed.' >&2
-  exit 1
-fi
+runtime=${RUNTIME_IMAGE:?Missing verified runtime}
+[[ "$runtime" =~ ^evan-agent-runtime:([a-f0-9]{64})$ ]]
+expected=${BASH_REMATCH[1]}
+docker image inspect "$runtime" >/dev/null
+# CentOS 无需安装 Python。使用镜像内 Python 比对已安装依赖和本次提交。
+for root in /app /incoming/code; do
+  actual=$(docker run --rm --network none --user 0:0 --memory 64m \
+    -v "$incoming:/incoming:ro" --entrypoint python "$runtime" \
+    /incoming/runtime-key.py "$root" /incoming/code/Dockerfile)
+  [[ "$actual" == "$expected" ]] || {
+    echo 'Runtime dependencies differ. Provision a matching runtime image before publishing; current service was not changed.' >&2
+    exit 1
+  }
+done
 echo "Using verified local runtime: $runtime"
 # 本地固定标签且禁用拉取；仅删除旧源码、复制新源码，不执行 uv/pip。
 DOCKER_BUILDKIT=0 timeout 180s docker build --pull=false --network=none \

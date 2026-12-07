@@ -44,15 +44,15 @@ Java 容器继续使用现有环境变量、网络和配置，不向 GitHub 添�
 2026-11-10 起，Agent CI 不再推送或拉取 GHCR。提交 main/master → 测试 → 打包 src、evals、依赖声明和 README → rsync 上传 → 服务器生成代码镜像 → 备份、切换、健康检查。
 只需已有 DEPLOY_SSH_KEY / DEPLOY_KNOWN_HOSTS，无需新镜像仓库或访问令牌。
 
-ci-build-code.sh 比较 uv.lock 与 pyproject.toml 的 SHA256；首次从现有 evan-agent-agent-1 镜像引导固定运行环境 evan-agent-runtime:依赖指纹，后续均基于固定标签构建，避免每次叠加旧代码层。
-Dockerfile.code 删除旧 src/evals 后复制新代码，因此删除的源码不会残留。保留 editable 安装路径 /app/src 和已有启动命令。
-构建禁用网络与镜像拉取，不重新安装 Python 依赖。新镜像通过 import 检查后，沿用原数据备份、版本切换、失败回滚逻辑。
-每次使用 evan-agent:提交SHA 标签，持久化数据仍在 shared/data。拉取仓库不再属于部署流程。
+代码镜像以服务器上已验证的运行环境为基础，替换 src、evals 和 README，保留 editable 安装路径。构建禁用网络，新版本通过 import 检查后才备份数据、切换并检查健康状态。
 
 ### 依赖与运行环境升级
 
-Actions 使用 uv.lock、pyproject.toml 和 Dockerfile 的摘要标识运行镜像。服务器已有对应镜像时只上传业务代码；缺少时由 runner 构建 linux/amd64 镜像，检查 PDF 和中文 OCR 依赖，压缩上传并校验后导入。运行环境准备和校验均在停止旧服务之前进行。旧工作流的 Re-run 使用旧提交，要通过新提交触发此流程。
-不要删除仍被使用的 runtime 标签。只有依赖/环境升级才需要传输完整镜像。
+Actions 根据 uv.lock、Dockerfile 和解析后的 pyproject.toml 计算指纹。仅改项目简介、TOML 注释或排版会复用已有环境。已有旧算法标签且三个输入文件完全匹配时，流程自动复用旧镜像。
+
+缓存未命中时，runner 使用 BuildKit 缓存构建 amd64 镜像，检查文档解析和中文 OCR，再通过 SSH/rsync 把 Docker 导出的镜像层同步至服务器。传输开启压缩，按文件内容校验。目的目录固定为 /opt/evan-agent/cache/runtime-transfer，后续发布可以复用相同的层和上次中断的部分文件。首次建立缓存仍需传输完整环境。该目录只用于传输，需为一份展开的镜像及传输中的变更预留磁盘空间。同步成功后清理已过时的层。
+
+服务器从缓存直接流式导入 Docker，核对 runner 和服务器的镜像 ID，随后验证应用代码与运行环境的指纹。以上操作都在停机前完成。Actions 分步显示缓存检查、构建、导出、上传和导入，上传步骤末尾的 rsync 统计可查看传输量。运行环境缓存命中时跳过上述构建、导出、上传和导入步骤。
 
 ### 验收
 
@@ -90,7 +90,7 @@ MySQL 容器、数据目录、Agent 和前端不随 Java 发布重启。Java 服
 | Connection timed out | 检查安全组、22 端口或上传链路；不关闭主机身份验证 |
 | Waiting for server release lock | 另一个仓库正在部署，等待完成；超出 10 分钟会失败 |
 
-旧 Upload and deploy 可能停留在镜像包传输。Agent 现改为仓库拉取；前端与 Java 继续使用 rsync 上传。
+旧 Upload and deploy 可能停留在镜像包传输。Agent 现按镜像层通过 rsync 续传，前端与 Java 继续上传各自的产物。
 确认旧任务仍在上传且要替换为新流程时，在 Actions 的运行详情中 Cancel workflow。
 修正 Secret 后可以重跑相同提交；若修改了工作流或脚本，必须提交并合并新版本，重跑旧任务仍会使用旧提交。
 
@@ -108,4 +108,4 @@ Java 备份为 /opt/evanlink-backend/backups/ci-SHA-RUN/app.jar。
 回滚 Agent：将 /opt/evan-agent/.env 的 AGENT_IMAGE 改为备份 image.env 中的旧标签，再 docker compose up -d。
 回滚前端：将对应备份的 index.html 通过临时文件恢复为网站入口。旧 assets 保留期间可恢复旧版本页面。
 
-上传使用 rsync --append-verify，日志显示字节进度。60 秒无传输活动会失败重试，每次最多 10 分钟，共三次；重试保留部分文件。总上传步骤限制 32 分钟。当前服务器已安装 rsync。传输速度仍取决于 GitHub runner 到服务器的网络，续传不保证提高带宽。
+小型代码包上传使用 rsync --append-verify，日志显示字节进度。60 秒无传输活动会失败重试，每次最多 10 分钟，共三次；重试保留部分文件。总上传步骤限制 32 分钟。当前服务器已安装 rsync。传输速度仍取决于 GitHub runner 到服务器的网络，续传不保证提高带宽。

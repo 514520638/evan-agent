@@ -1,22 +1,44 @@
 #!/usr/bin/env bash
-# 在 Actions runner 构建运行环境。只有依赖或基础镜像配方变化时才上传完整镜像。
+# INPUT: CI 的代码、运行镜像及 SSH 部署配置。OUTPUT: 已核验的本地运行环境。
 set -Eeuo pipefail
-remote=${1:?Missing deployment directory}
-[[ "$remote" =~ ^/tmp/evan-agent-ci-[a-f0-9]{40}-[0-9]+-[0-9]+$ ]]
-fingerprint=$(sha256sum uv.lock pyproject.toml Dockerfile | sha256sum | cut -d' ' -f1)
-runtime="evan-agent-runtime:$fingerprint"
-ssh_args=(-i ~/.ssh/deploy -o BatchMode=yes -o StrictHostKeyChecking=yes "root@${HOST:?}")
-state=$(ssh "${ssh_args[@]}" "if docker image inspect '$runtime' >/dev/null 2>&1; then echo present; else echo missing; fi")
-case "$state" in
-  present) echo "Using cached runtime $runtime"; exit 0 ;;
-  missing) echo "Building runtime $runtime" ;;
-  *) echo "Unexpected runtime check response" >&2; exit 1 ;;
+phase=${1:?Missing phase}
+runtime=${RUNTIME_IMAGE:?Missing runtime image tag}
+[[ "$runtime" =~ ^evan-agent-runtime:[a-f0-9]{64}$ ]]
+server="root@${HOST:?}"
+ssh_cmd=(ssh -i ~/.ssh/deploy -o BatchMode=yes -o StrictHostKeyChecking=yes)
+cache=/opt/evan-agent/cache/runtime-transfer
+case "$phase" in
+  check)
+    # 对旧算法使用相同输入的已有镜像直接加标签，避免升级发布脚本触发全量传输。
+    legacy=$(sha256sum uv.lock pyproject.toml Dockerfile | sha256sum | cut -d' ' -f1)
+    state=$("${ssh_cmd[@]}" "$server" "if docker image inspect '$runtime' >/dev/null 2>&1; then echo present; elif docker image inspect evan-agent-runtime:$legacy >/dev/null 2>&1; then docker tag evan-agent-runtime:$legacy '$runtime' && echo present; else echo missing; fi")
+    [[ "$state" == present || "$state" == missing ]]
+    echo "Runtime cache: $state"
+    echo "state=$state" >> "$GITHUB_OUTPUT"
+    ;;
+  export)
+    docker run --rm --network none --entrypoint sh "$runtime" -ec \
+      'python -c "import pypdf, xlrd, defusedxml, evan_agent.api"; command -v pdftoppm; tesseract --list-langs | grep -Fx chi_sim'
+    mkdir runtime-export
+    docker save "$runtime" | tar -xf - -C runtime-export
+    du -sh runtime-export
+    ;;
+  upload)
+    # 固定缓存目录允许跨工作流续传。rsync 逐文件校验并在传完后清理旧层。
+    "${ssh_cmd[@]}" "$server" "install -d -m 700 '$cache'"
+    for attempt in 1 2 3; do
+      if rsync -rtzc --delete-after --partial-dir=.rsync-partial --timeout=90 \
+        --info=progress2 --stats -e "${ssh_cmd[*]}" runtime-export/ "$server:$cache/"; then
+        exit 0
+      fi
+      echo "Layer upload interrupted (attempt $attempt/3)" >&2
+    done
+    exit 1
+    ;;
+  import)
+    expected=$(docker image inspect --format '{{.Id}}' "$runtime")
+    [[ "$expected" =~ ^sha256:[a-f0-9]{64}$ ]]
+    "${ssh_cmd[@]}" "$server" "set -eo pipefail; cd '$cache'; tar --exclude=.rsync-partial -cf - -- * | docker load; test \"\$(docker image inspect --format '{{.Id}}' '$runtime')\" = '$expected'"
+    ;;
+  *) exit 2 ;;
 esac
-
-docker build --platform linux/amd64 -t "$runtime" .
-docker run --rm --network none --entrypoint sh "$runtime" -ec \
-  'python -c "import pypdf, xlrd, defusedxml, evan_agent.api"; command -v pdftoppm; tesseract --list-langs | grep -Fx chi_sim'
-docker save "$runtime" | gzip -1 > runtime.tar.gz
-sha256sum runtime.tar.gz > runtime.tar.gz.sha256
-bash deploy/ci-upload.sh "$remote" runtime.tar.gz runtime.tar.gz.sha256
-ssh "${ssh_args[@]}" "cd '$remote' && sha256sum -c runtime.tar.gz.sha256 && docker load -i runtime.tar.gz && docker image inspect '$runtime' >/dev/null && rm -- runtime.tar.gz runtime.tar.gz.sha256"

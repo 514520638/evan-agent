@@ -5,6 +5,8 @@
 | 文件 | 职责 |
 | --- | --- |
 | compose.yaml | 单实例资源限制、端口和数据挂载 |
+| runtime-key.py | 计算 CI 与服务器共用的运行环境指纹 |
+| ci-ensure-runtime.sh | 检查或迁移缓存标签、分层续传、导入并核验镜像 ID |
 | ci-upload.sh | 代码包与部署配置续传 |
 | ci-build-code.sh | 校验依赖、固定环境、本地生成代码镜像及导入检查 |
 | Dockerfile.code | 清理旧源码后复制新源码，不安装依赖 |
