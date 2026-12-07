@@ -69,6 +69,66 @@ class ApiTests(unittest.TestCase):
         self.client.post(BASE+'/auth/guest', headers=HEADERS)
         self.assertEqual(self.client.delete(BASE+'/conversations/'+other, headers=HEADERS).status_code, 403)
 
+    def test_large_owner_archive_roundtrip(self):
+        self.login()
+        # 超过原 3 MB 限制，分块传输并按原始字节下载，重复上传复用原件。
+        raw=b'large document'+bytes(8*1024*1024)
+        base=BASE+'/policies'
+        def upload():
+            chunks=(raw[n:n+65536] for n in range(0,len(raw),65536))
+            response=self.client.post(base,params={'name':'合同.doc'},headers=HEADERS,content=chunks)
+            self.assertEqual(response.status_code,200)
+            return response.json()
+        key=upload()['id']
+        self.assertTrue(upload()['duplicate'])
+        self.assertEqual(self.client.get(f'{base}/{key}/original').content,raw)
+        self.assertEqual(self.client.delete(f'{base}/{key}',headers=HEADERS).status_code,200)
+        self.assertEqual(self.client.get(f'{base}/{key}/original').status_code,404)
+
+    def test_transient_document_is_parsed_without_archiving(self):
+        self.login()
+        endpoint=BASE+'/policies'
+        params={'name':'临时合同.txt','transient':'true'}
+        response=self.client.post(endpoint,params=params,content='仅用于本轮解读'.encode(),headers=HEADERS)
+        self.assertIn('仅用于本轮解读',response.json()['content'])
+        self.assertEqual(self.client.get(endpoint).json()['items'],[])
+        self.assertEqual(list((self.service.knowledge.path.parent/'archive_originals').iterdir()),[])
+        self.client.post(BASE+'/auth/logout',headers=HEADERS)
+        self.client.post(BASE+'/auth/guest',headers=HEADERS)
+        self.assertEqual(self.client.post(endpoint,params=params,headers=HEADERS,content=b'x').status_code,403)
+
+    def test_archived_metadata_and_expiry(self):
+        self.login()
+        base=BASE+'/policies'
+        result=self.client.post(base,params={'name':'旧保险.txt'},headers=HEADERS,content='合同条款'.encode())
+        url=base+'/'+result.json()['id']+'/confirm'
+        metadata={'title':'保险A','note':'驾驶员保障','category':'保险','insurer':'示例保险公司',
+                  'effective_on':'2020-01-01','expires_on':'2021-01-01'}
+        self.assertEqual(self.client.post(url,json=metadata,headers=HEADERS).status_code,200)
+        row=self.client.get(base).json()['items'][0]
+        self.assertEqual(row['validity'],'已过期')
+        self.assertEqual(row['insurer'],metadata['insurer'])
+        self.assertTrue(row['updated_at'])
+        metadata['expires_on']='2019-01-01'
+        self.assertEqual(self.client.post(url,json=metadata,headers=HEADERS).status_code,400)
+
+    def test_private_policy_review_and_original_download(self):
+        self.login()
+        raw='虚构保险条款：旅行附加保障，发生意外须核对原文。'.encode()
+        base=BASE+'/policies'
+        response=self.client.post(base,params={'name':'保障.txt'},headers=HEADERS,content=raw)
+        self.assertEqual(response.status_code,200)
+        doc=base+'/'+response.json()['id']
+        self.assertEqual(self.client.get(doc+'/preview').json()['count'],1)
+        self.assertEqual(self.client.get(doc+'/original').content,raw)
+        self.assertIn(raw.decode(),self.client.get(doc+'/view').text)
+        self.assertEqual(self.client.post(doc+'/confirm',headers=HEADERS,json={'title':'虚构保障','note':''}).status_code,200)
+        self.assertEqual(self.client.get(base).json()['items'][0]['state'],'confirmed')
+        self.client.post(BASE+'/auth/logout',headers=HEADERS)
+        self.client.post(BASE+'/auth/guest',headers=HEADERS)
+        for path in (base,doc+'/original',doc+'/preview',doc+'/view'):
+            self.assertEqual(self.client.get(path).status_code,403)
+
     def test_profile_management_owner_only_and_visibility(self):
         """管理入口必须认证，修改公开范围后访客立即失去读取权限。"""
         from evan_agent.auth import AuthContext

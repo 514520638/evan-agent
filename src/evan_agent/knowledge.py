@@ -129,12 +129,15 @@ class KnowledgeStore:
             raise EntryNotFoundError("资料不存在或当前身份无权查看。")
         return ProfileEntry(**dict(row))
 
-    def list_entries(self, identity: AuthContext, *, category: str | None = None,
+    def list_entries(self, identity: AuthContext, *, category: str | None = None, visibility: str | None = None,
                      limit: int = 50, offset: int = 0) -> list[ProfileEntry]:
         """分页读取可见资料，按更新时间倒序返回；不允许无限拉取。"""
         if type(limit) is not int or not 1 <= limit <= 200 or type(offset) is not int or offset < 0:
             raise ValueError("limit 须为 1–200 的整数，offset 须为非负整数。")
         clause, args = self._read_scope(identity)
+        if visibility is not None:
+            clause += " AND visibility = ?"
+            args.append(visibility)
         if category is not None:
             clause += " AND category = ?"
             args.append(category)

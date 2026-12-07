@@ -13,6 +13,7 @@ from evan_agent.sessions import SessionStore, SessionBusyError
 from evan_agent.conversation_db import DEFAULT_SESSION_DB
 from evan_agent.blog_author import blog_taxonomy
 from evan_agent.blog_workflow import make_publish_tool, token_budget
+from evan_agent.policies import Policies, benefits_tool
 from evan_agent.images import ImageStore, build_image_tools
 from evan_agent.web_search import web_search, search_enabled
 
@@ -26,8 +27,9 @@ def build_agent(knowledge, sessions):
     model = ChatAnthropic(model=name, api_key=key,
                           base_url=(os.getenv('MINIMAX_BASE_URL') or 'https://api.minimax.cn/anthropic').strip(),
                           max_tokens=token_budget("AGENT_CHAT_MAX_TOKENS", 4096), timeout=60, max_retries=1)
-    return create_agent(model=model, tools=[*build_knowledge_tools(knowledge), *build_image_tools(ImageStore(knowledge.path.parent, sessions)), blog_taxonomy, make_publish_tool(model, knowledge.path.parent), *([web_search] if search_enabled() else [])],
-                        middleware=build_middleware(model, lifecycle_logs=False),
+    policies = Policies(knowledge.path.parent / "policies.sqlite3")
+    return create_agent(model=model, tools=[*benefits_tool(policies), *build_knowledge_tools(knowledge), *build_image_tools(ImageStore(knowledge.path.parent, sessions)), blog_taxonomy, make_publish_tool(model, knowledge.path.parent), *([web_search] if search_enabled() else [])],
+                        middleware=build_middleware(model, lifecycle_logs=False, policies=policies),
                         context_schema=AuthContext, checkpointer=sessions.checkpointer)
 
 

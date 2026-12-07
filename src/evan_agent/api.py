@@ -3,7 +3,8 @@
 默认监听 127.0.0.1:8001。当前会话和 checkpoint 使用 SQLite，仍为单进程，不能启用多个 worker。
 """
 
-from dataclasses import asdict
+from datetime import date
+from dataclasses import asdict, replace
 from contextlib import asynccontextmanager
 import json
 import asyncio
@@ -39,6 +40,15 @@ PREFIX = '/agent-api'
 COOKIE = 'evan_agent_session'
 
 
+class PolicyApproval(BaseModel):
+    effective_on: date | None = None
+    expires_on: date | None = None
+    insurer: str | None = Field(default=None,max_length=200)
+    category: Literal['保险','合同','证书','其他'] | None = None
+    title: str = Field(min_length=1, max_length=200)
+    note: str = Field(default='', max_length=20000)
+
+
 class ProfileBody(BaseModel):
     """管理表单仅接受资料字段；归属和来源由服务端决定。"""
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
@@ -61,6 +71,8 @@ class ConversationTitle(BaseModel):
 class MessageBody(BaseModel):
     model_config = ConfigDict(extra='forbid')
     message: str = Field(min_length=1)
+    temporary_document: str | None = Field(default=None,max_length=120000)
+    archive_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     image_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
 
 
@@ -161,12 +173,12 @@ def create_app(service=None):
         return JSONResponse({'detail': '资料不存在。'}, status_code=404)
 
     @app.get(PREFIX + '/profiles')
-    def profiles(request: Request, offset: int = 0, limit: int = 20):
+    def profiles(request: Request, offset: int = 0, limit: int = 20, visibility: Literal["public", "private"] | None = None):
         user = identity(request)
         require_owner(user)
         if not 1 <= limit <= 100 or offset < 0:
             raise HTTPException(400, '分页参数无效。')
-        items = service.knowledge.list_entries(user, limit=limit + 1, offset=offset)
+        items = service.knowledge.list_entries(user, visibility=visibility, limit=limit + 1, offset=offset)
         return {'items': [asdict(item) for item in items[:limit]], 'has_more': len(items) > limit}
 
     @app.post(PREFIX + '/profiles', status_code=201)
@@ -404,6 +416,20 @@ def create_app(service=None):
         if service.sessions.pending_for(user, conversation_id):
             raise HTTPException(409, '请先确认或取消待审批事项。')
         prompt = body.message
+        if body.temporary_document:
+            require_owner(user)
+            user=replace(user,temporary_document=body.temporary_document)
+        if body.archive_id:
+            require_owner(user)
+            try:
+                page = policies.read(user,body.archive_id,0)
+            except LookupError:
+                raise HTTPException(404,'所选档案已被删除，请重新选择') from None
+            if page.get('status')=='draft':
+                raise HTTPException(409,'请先核对并确认该档案')
+            if not page['readable']:
+                raise HTTPException(422,'该文件暂无可读文字，请在个人档案补录或上传文字版')
+            prompt += f'\n\n[本轮档案](/agent-api/policies/{body.archive_id}/view)'
         if body.image_id:
             try:
                 service.images.get(user, conversation_id, body.image_id)
@@ -433,6 +459,123 @@ def create_app(service=None):
         require_owner(user)
         service.sessions.cancel_pending(user, conversation_id, approval_id)
         return {'status': 'cancelled'}
+
+    from urllib.parse import quote
+    from evan_agent.policies import Policies
+    from pathlib import Path
+    import hashlib
+    import errno
+    policies = Policies(service.knowledge.path.parent / 'policies.sqlite3')
+    document_slot = BoundedSemaphore(1)
+
+    @app.get(PREFIX + '/policies')
+    def list_policies(request: Request):
+        return {'items': policies.list(identity(request))}
+
+    @app.post(PREFIX + '/policies')
+    async def import_policy(request: Request, name: str, transient: bool=False):
+        user = identity(request)
+        require_owner(user)
+        if not document_slot.acquire(blocking=False):
+            raise HTTPException(429, '正在解析另一份原件，请稍后再试')
+        try:
+            name=policies.validate_name(name)
+            tmp=policies.staging()
+            path=Path(tmp.name)
+            try:
+                digest=hashlib.sha256()
+                with tmp:
+                    async for chunk in request.stream():
+                        require_owner(user)
+                        await anyio.to_thread.run_sync(policies.append_chunk,tmp,digest,chunk)
+                if transient:
+                    rows=await anyio.to_thread.run_sync(policies.extract_path,path,Path(name).suffix.lower())
+                    require_owner(user)
+                    content='\n'.join(f'【{loc}】{text}' for loc,text in rows)
+                    if not content:raise HTTPException(422,'未读取到文字，请使用清晰且未加密的文档')
+                    if len(content)>120000:raise HTTPException(422,'全文超过单次临时解读容量，请按章节拆分')
+                    return {'content':content}
+                return await anyio.to_thread.run_sync(policies.finish,user,name,path,digest.hexdigest())
+            finally:
+                path.unlink(missing_ok=True)
+        except OSError as error:
+            if error.errno==errno.ENOSPC:
+                raise HTTPException(507,'个人档案存储空间不足，请整理文件后再试') from None
+            raise
+        finally:
+            document_slot.release()
+
+    @app.post(PREFIX + '/policies/{key}/confirm')
+    def confirm_policy(key: str, body: PolicyApproval, request: Request):
+        try: policies.confirm(identity(request),key,body.title,body.note,
+                             body.effective_on and body.effective_on.isoformat(),body.expires_on and body.expires_on.isoformat(),body.insurer,body.category)
+        except LookupError: raise HTTPException(404,'原件不存在') from None
+        return {'status':'confirmed'}
+
+    @app.post(PREFIX + '/policies/{key}/reindex')
+    def reindex_policy(key: str, request: Request):
+        user=identity(request)
+        require_owner(user)
+        if not document_slot.acquire(blocking=False):
+            raise HTTPException(429,'正在解析其他原件，请稍后重试')
+        try:return policies.reindex(user,key)
+        except LookupError:raise HTTPException(404,'原件不存在') from None
+        finally:document_slot.release()
+
+    @app.get(PREFIX + '/policies/{key}/preview')
+    def preview_policy(key: str, request: Request):
+        try: return policies.preview(identity(request),key)
+        except LookupError: raise HTTPException(404,'原件不存在') from None
+
+    @app.get(PREFIX + '/policies/{key}/view')
+    def view_archive(key: str, request: Request):
+        from html import escape
+        user=identity(request)
+        try:
+            name,title,_,passages=policies.contents(user,key)
+        except LookupError:
+            raise HTTPException(404,'原件不存在') from None
+        mime={'.pdf':'application/pdf','.png':'image/png','.jpg':'image/jpeg',
+              '.jpeg':'image/jpeg','.webp':'image/webp'}.get(Path(name).suffix.lower())
+        headers={'X-Content-Type-Options':'nosniff','Cache-Control':'private, no-store',
+                 'Content-Security-Policy':"sandbox; default-src 'none'; style-src 'unsafe-inline'",
+                 'Referrer-Policy':'no-referrer'}
+        if mime:
+            _,data=policies.document(user,key)
+            headers['Content-Disposition']="inline; filename*=UTF-8''"+quote(name,safe='')
+            if mime == 'application/pdf':
+                from evan_agent.pdf_preview import corrected_preview
+                from starlette.background import BackgroundTask
+                preview_file = corrected_preview(data, name, policies.originals)
+                if preview_file:
+                    return FileResponse(preview_file,media_type=mime,headers=headers,
+                                        background=BackgroundTask(preview_file.unlink,missing_ok=True))
+            if isinstance(data,Path):return FileResponse(data,media_type=mime,headers=headers)
+            return Response(data,media_type=mime,headers=headers)
+        # Office 与文本文件展示本地提取的文字，不将私人原件发给第三方预览服务。
+        sections=''.join(f'<section><small>{escape(loc)}</small><p>{escape(text)}</p></section>' for loc,text in passages)
+        page=('<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
+              '<meta name="viewport" content="width=device-width,initial-scale=1">'
+              '<style>:root{color-scheme:light dark}body{max-width:50rem;margin:2rem auto;padding:0 1rem;'
+              'font:16px/1.7 system-ui;overflow-wrap:anywhere}p{white-space:pre-wrap;margin:.25em 0 1em}'
+              'small{opacity:.7}</style><title>'+escape(title)+'</title><h1>'+escape(title)+'</h1>'
+              '<p>文档文字预览 · '+escape(name)+'</p>'+(sections or '<p>未提取到文字，可返回个人档案补录内容。</p>')+'</html>')
+        return Response(page,media_type='text/html',headers=headers)
+
+    @app.get(PREFIX + '/policies/{key}/original')
+    def download_policy(key: str, request: Request):
+        try: name,data=policies.document(identity(request),key)
+        except LookupError: raise HTTPException(404,'原件不存在') from None
+        if isinstance(data,Path):
+            return FileResponse(data,filename=name,media_type='application/octet-stream',headers={'X-Content-Type-Options':'nosniff'})
+        return Response(data,media_type='application/octet-stream',headers={
+            'Content-Disposition': "attachment; filename*=UTF-8''"+quote(name,safe=''),
+            'X-Content-Type-Options':'nosniff'})
+
+    @app.delete(PREFIX + '/policies/{key}')
+    def delete_policy(key: str, request: Request):
+        policies.remove(identity(request),key)
+        return {'status':'deleted'}
 
     return app
 

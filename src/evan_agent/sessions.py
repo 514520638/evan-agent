@@ -4,6 +4,8 @@
 模型输入不承担权限校验，所有历史读取与写入都在此模块检查身份。
 """
 
+import os
+import re
 from copy import deepcopy
 from contextlib import closing
 from dataclasses import dataclass, field, replace
@@ -12,7 +14,7 @@ from time import perf_counter
 from typing import Any
 from uuid import uuid4
 
-from langchain_core.messages import BaseMessage, HumanMessage, AIMessageChunk, ToolMessage
+from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, AIMessageChunk, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
@@ -308,7 +310,20 @@ class SessionStore:
             active_message = object()
             visible_stream = CitationStream()
             searches_announced = set()
-            if streaming:
+            # 型号查询直接读与服务装配一致的配置，避免旧对话里的自述覆盖它。
+            model_query = approval_id is None and re.fullmatch(
+                r"你(?:现在|当前)?(?:用的|使用的|基于的?)?(?:是)?(?:什么|哪个)(?:大)?模型[？?。！!]*",
+                prompt.strip(),
+            )
+            if model_query:
+                model_name = (os.getenv("MODEL") or "MiniMax-M4").strip()
+                answer = f"我当前配置的语言模型是 {model_name}。"
+                result = {"messages": [*value["messages"], AIMessage(content=answer)]}
+                if streaming:
+                    first_text_ms = round((perf_counter() - response_started) * 1000)
+                    yield {"type": "message_start"}
+                    yield {"type": "delta", "text": answer}
+            elif streaming:
                 with closing(agent.stream(value, config=config, context=context,
                                           stream_mode=["messages", "values"])) as events:
                     for mode, payload in events:

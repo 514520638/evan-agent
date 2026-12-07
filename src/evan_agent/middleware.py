@@ -257,14 +257,14 @@ class AuditedSummarizationMiddleware(SummarizationMiddleware):
 
 
 def build_middleware(model, settings: MiddlewareSettings | None = None,
-                     writer: AuditWriter | None = None, *, lifecycle_logs: bool = True) -> list[AgentMiddleware]:
+                     writer: AuditWriter | None = None, *, lifecycle_logs: bool = True, policies=None) -> list[AgentMiddleware]:
     """统一装配顺序，测试可传入临时日志目录及小阈值。"""
     settings = settings or MiddlewareSettings.from_env()
     writer = writer or AuditWriter()
     return [
         AuditMiddleware(writer),
         *([LifecycleMiddleware()] if lifecycle_logs else []),
-        PersonaMiddleware(),
+        PersonaMiddleware(policies),
         # before_model 正序：先检查上限，避免达到上限后继续付费生成摘要。
         ModelCallLimitMiddleware(run_limit=settings.model_run_limit, exit_behavior="end"),
         AuditedSummarizationMiddleware(model, writer, settings),

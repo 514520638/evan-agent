@@ -42,6 +42,7 @@ class AuthContext:
     role: str = "guest"
     expires_at: float = 0.0
     conversation_id: str | None = None
+    temporary_document: str | None = field(default=None, compare=False, repr=False)
     revoked: Event = field(default_factory=Event, compare=False, repr=False)
 
     @classmethod
