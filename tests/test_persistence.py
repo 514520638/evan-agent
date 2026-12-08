@@ -117,6 +117,28 @@ class PersistenceTests(unittest.TestCase):
         self.assertEqual(state['operation']['status'],'interrupted')
         self.assertIsNone(self.store.pending_for(identity,chat))
 
+    def test_interrupted_question_and_partial_survive_restart_and_retry_once(self):
+        self.login()
+        chat = self.client.post(B+'/conversations', headers=H).json()['conversation_id']
+        url = f'{B}/conversations/{chat}'
+        question = '你是什么模型'
+        owner = self.store._items[chat].owner
+        events = self.store.events(None, owner, chat, question)
+        next(events)
+        visible = next(events)['text']
+        events.close()
+        self.restart(self.client.cookies)
+        op = self.client.get(url).json()['operation']
+        self.assertEqual((op['prompt'], op['partial'], op['status']), (question, visible, 'interrupted'))
+        self.assertTrue(op['retryable'])
+        self.assertNotIn('partial', self.client.get(url+'/status').json()['operation'])
+        payload = {'message': question, 'retry_of': op['id']}
+        first = decode(self.client.post(url+'/messages', headers=H, json=payload))[-1]
+        self.assertEqual(first['type'], 'done')
+        stale = decode(self.client.post(url+'/messages', headers=H, json=payload))[-1]
+        self.assertEqual(stale['code'], 'conflict')
+        self.assertEqual(len(self.client.get(url).json()['messages']), 2)
+
     def test_deleted_chat_and_title_stay_deleted_after_restart(self):
         self.login()
         chat = self.client.post(B+'/conversations', headers=H).json()['conversation_id']

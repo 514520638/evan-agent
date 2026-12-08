@@ -18,10 +18,12 @@ import anyio
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
+from fastapi.responses import JSONResponse, FileResponse
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+from evan_agent.reply_stream import ReplyStream
+from evan_agent import voice
 from evan_agent.blog_identity import BlogIdentity
 from evan_agent.guest_questions import GuestQuestions
 from evan_agent.auth import AuthContext, AuthenticationError, require_owner
@@ -38,6 +40,10 @@ from evan_agent.middleware import DEFAULT_AUDIT_DIR
 
 PREFIX = '/agent-api'
 COOKIE = 'evan_agent_session'
+
+
+class NarrationBody(BaseModel):
+    text: str = Field(min_length=1, max_length=1400)
 
 
 class PolicyApproval(BaseModel):
@@ -71,6 +77,7 @@ class ConversationTitle(BaseModel):
 class MessageBody(BaseModel):
     model_config = ConfigDict(extra='forbid')
     message: str = Field(min_length=1)
+    retry_of: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     temporary_document: str | None = Field(default=None,max_length=120000)
     archive_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     image_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
@@ -100,6 +107,8 @@ def create_app(service=None):
     limits = RequestLimits()
     blog_identity = BlogIdentity()
     questions = GuestQuestions(service.knowledge.path.parent / 'guest_questions.sqlite3')
+    reply_jobs = set()
+    voice_slots = BoundedSemaphore(3)
     capacity = BoundedSemaphore(concurrent_requests)
     origins = [v.strip() for v in os.getenv('AGENT_ALLOWED_ORIGINS',
         'http://127.0.0.1:8081,http://localhost:8081,http://127.0.0.1:8001,http://localhost:8001').split(',') if v.strip()]
@@ -114,6 +123,8 @@ def create_app(service=None):
         try:
             yield
         finally:
+            if reply_jobs:
+                await asyncio.gather(*tuple(reply_jobs), return_exceptions=True)
             await anyio.to_thread.run_sync(questions.close)
             await anyio.to_thread.run_sync(maintenance.close)
             if managed_service:
@@ -295,6 +306,10 @@ def create_app(service=None):
                 'pending': service.sessions.pending_for(user, conversation_id),
                 **service.sessions.operation_for(user, conversation_id)}
 
+    @app.get(PREFIX + '/conversations/{conversation_id}/status')
+    def conversation_status(conversation_id: str, request: Request):
+        return service.sessions.operation_for(identity(request), conversation_id, summary=True)
+
     @app.delete(PREFIX + '/conversations/{conversation_id}/messages')
     def clear(conversation_id: str, request: Request):
         service.sessions.clear(identity(request), conversation_id)
@@ -318,7 +333,7 @@ def create_app(service=None):
             if not capacity.acquire(blocking=False):
                 yield encode({'type': 'error', 'code': 'busy', 'message': '当前请求较多，请稍后再试。'})
                 return
-            if not user.is_owner and kwargs.get('prompt'):
+            if not user.is_owner and kwargs.get('prompt') and not kwargs.get('retry_of'):
                 try:
                     await anyio.to_thread.run_sync(questions.add, kwargs['prompt'].split('\n\n![上传的图片]')[0], request.client.host if request.client else None)
                 except Exception:
@@ -328,32 +343,33 @@ def create_app(service=None):
             iterator = service.sessions.events(agent, user, conversation_id, **kwargs)
             advancing = None
             sentinel = object()
-            def advance():
+            def authorize():
                 if admin_cookie:
                     blog_identity.check_stream(admin_cookie, user)
                 else:
                     sessions.require(token)
+
+            def advance():
+                authorize()
                 scope = blog_session.set(admin_cookie)
                 try:
                     return next(iterator, sentinel)
                 finally:
                     blog_session.reset(scope)
             try:
-                while not await request.is_disconnected():
+                while True:
                     advancing = asyncio.create_task(anyio.to_thread.run_sync(advance))
                     while not advancing.done():
                         done, _ = await asyncio.wait({advancing}, timeout=15)
                         if not done:
-                            sessions.require(token)
-                            if await request.is_disconnected():
-                                return
+                            await anyio.to_thread.run_sync(authorize)
                             # SSE 注释保活，不会被前端当成模型文本。
                             yield ': heartbeat\n\n'
                     event = advancing.result()
                     advancing = None
                     if event is sentinel:
                         break
-                    sessions.require(token)
+                    await anyio.to_thread.run_sync(authorize)
                     yield encode(event)
             except Exception as error:
                 code = 'unauthorized' if isinstance(error, PermissionError) else 'conflict' if isinstance(error, SessionBusyError) else 'agent_error'
@@ -367,7 +383,7 @@ def create_app(service=None):
                     code, detail = 'step_limit', '本轮已达到处理步数上限。请缩小分析范围后继续。'
                 yield encode({'type': 'error', 'code': code, 'message': detail})
             finally:
-                # 断流时关闭生成器，释放 busy 标记与非审批 checkpoint。
+                # 执行终止后释放并发名额与 checkpoint。
                 with anyio.CancelScope(shield=True):
                     if advancing is not None:
                         try:
@@ -376,8 +392,37 @@ def create_app(service=None):
                             pass
                     await anyio.to_thread.run_sync(iterator.close)
                 capacity.release()
-        return StreamingResponse(generate(), media_type='text/event-stream',
-                                 headers={'X-Accel-Buffering': 'no', 'Cache-Control': 'no-store'})
+        return ReplyStream(generate(), reply_jobs)
+
+    @app.post(PREFIX + '/conversations/{conversation_id}/voice/transcribe')
+    async def transcribe(conversation_id: str, request: Request, preview: bool = False):
+        service.sessions.history(identity(request), conversation_id)
+        throttle(request, 'voice-preview' if preview else 'voice-input', 30 if preview else 12)
+        if not voice_slots.acquire(blocking=False):
+            raise HTTPException(429, '语音服务繁忙，请稍后再试。')
+        try:
+            content = bytearray()
+            async for chunk in request.stream():
+                if len(content) + len(chunk) > 2_100_000:
+                    raise HTTPException(413, '录音过长，请分段输入。')
+                content.extend(chunk)
+            return {'text': await voice.transcribe(bytes(content))}
+        finally:
+            voice_slots.release()
+
+    @app.post(PREFIX + '/conversations/{conversation_id}/voice/read')
+    async def read_reply(conversation_id: str, body: NarrationBody, request: Request):
+        history = service.sessions.history(identity(request), conversation_id)
+        # 仅朗读当前身份能查看的助手回复，禁止把接口当作任意文本配音服务。
+        if not any(m.type == 'ai' and body.text in display_text(m.text) for m in history if m.text):
+            raise HTTPException(404, '未找到可朗读的回复，请刷新会话。')
+        throttle(request, 'voice-output', 30)
+        if not voice_slots.acquire(blocking=False):
+            raise HTTPException(429, '语音服务繁忙，请稍后再试。')
+        try:
+            return Response(await voice.narrate(body.text), media_type='audio/mpeg')
+        finally:
+            voice_slots.release()
 
     @app.post(PREFIX + '/conversations/{conversation_id}/images')
     async def upload_image(conversation_id: str, request: Request):
@@ -438,7 +483,7 @@ def create_app(service=None):
             except (LookupError, OSError):
                 raise HTTPException(410, '图片已过期，请重新上传。') from None
             prompt += f'\n\n![上传的图片](/agent-api/conversations/{conversation_id}/images/{body.image_id})'
-        return stream(request, user, conversation_id, prompt=prompt)
+        return stream(request, user, conversation_id, prompt=prompt, retry_of=body.retry_of)
 
     @app.post(PREFIX + '/conversations/{conversation_id}/approvals/{approval_id}')
     def approve(conversation_id: str, approval_id: str, body: ReviewBody, request: Request):

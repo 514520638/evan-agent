@@ -226,11 +226,14 @@ class SessionStore:
             item = self._get(identity, conversation_id)
             return deepcopy(item.pending["review"]) if item.pending else None
 
-    def operation_for(self, identity, conversation_id):
+    def operation_for(self, identity, conversation_id, *, summary=False):
         """断线后的只读核对入口，不重复执行模型或写入。"""
         with self._lock:
             item = self._get(identity, conversation_id)
-            return {"running": item.busy, "operation": deepcopy(item.operation)}
+            operation = item.operation
+            if operation and (summary or operation["status"] != "interrupted"):
+                operation = {k: v for k, v in operation.items() if k not in {"prompt", "partial", "retryable"}}
+            return {"running": item.busy, "operation": deepcopy(operation)}
 
     def save_review_draft(self, identity, conversation_id, approval_id, decisions):
         """暂存审批表单，不恢复 Agent，也不写个人资料；最终提交仍需确认。"""
@@ -256,7 +259,7 @@ class SessionStore:
             self._persist(conversation_id, item)
 
     def events(self, agent, identity, conversation_id, prompt=None, *, approval_id=None,
-               decision=None, streaming=True):
+               decision=None, streaming=True, retry_of=None):
         """共享的执行状态机；CLI 和 HTTP 都消费相同事件。
 
         到达审批点后返回 approval_required 并结束当前请求，保留 checkpoint。
@@ -267,6 +270,11 @@ class SessionStore:
             item = self._get(identity, conversation_id)
             if item.busy:
                 raise SessionBusyError("该聊天正在执行，请勿重复发送。")
+            if retry_of is not None:
+                previous = item.operation or {}
+                if (previous.get("id") != retry_of or previous.get("status") != "interrupted"
+                        or not previous.get("retryable") or previous.get("writes") or previous.get("prompt") != prompt):
+                    raise SessionBusyError("该轮已更新或涉及外部操作，请核对后重新提问。")
             if approval_id is not None:
                 from evan_agent.auth import require_owner
                 require_owner(identity)
@@ -283,15 +291,36 @@ class SessionStore:
                 thread_id = uuid4().hex
                 known_messages = {message.id for message in item.messages}
                 value = {"messages": [*deepcopy(item.messages), HumanMessage(content=prompt)]}
+            original = prompt if approval_id is None else item.pending["review"].get("user_message", "")
             item.pending = None
             item.busy = True
-            item.operation = {"id": approval_id or thread_id, "thread_id": thread_id, "status": "running", "writes": []}
+            item.operation = {"id": approval_id or thread_id, "thread_id": thread_id, "status": "running", "writes": [],
+                              "prompt": original, "partial": "",
+                              "retryable": approval_id is None and not identity.temporary_document
+                              and "/agent-api/" not in original}
             self._persist(conversation_id, item)
         config = {"configurable": {"thread_id": thread_id}}
         context = replace(identity, conversation_id=conversation_id)
         paused = False
         response_started = perf_counter()
         first_text_ms = None
+        last_save = perf_counter()
+        def delta(text):
+            # 在内存中保留可见文本，每两秒落盘一次；异常结束时立即保存最后一段。
+            nonlocal last_save
+            with self._lock:
+                item.operation["partial"] += text
+                if perf_counter() - last_save >= 2:
+                    self._persist(conversation_id, item)
+                    last_save = perf_counter()
+            return {"type": "delta", "text": text}
+
+        def mark_tool_use():
+            with self._lock:
+                if item.operation["retryable"]:
+                    item.operation["retryable"] = False
+                    self._persist(conversation_id, item)
+
         def capture_receipts(state):
             with self._lock:
                 changed = False
@@ -322,7 +351,7 @@ class SessionStore:
                 if streaming:
                     first_text_ms = round((perf_counter() - response_started) * 1000)
                     yield {"type": "message_start"}
-                    yield {"type": "delta", "text": answer}
+                    yield delta(answer)
             elif streaming:
                 with closing(agent.stream(value, config=config, context=context,
                                           stream_mode=["messages", "values"])) as events:
@@ -336,6 +365,7 @@ class SessionStore:
                                 if message.id in known_messages:
                                     continue
                                 for call in getattr(message, 'tool_calls', []):
+                                    mark_tool_use()
                                     if call.get('name') == 'web_search' and call.get('id') not in searches_announced:
                                         searches_announced.add(call.get('id'))
                                         yield {'type': 'search_status', 'message': '正在联网搜索…'}
@@ -344,22 +374,24 @@ class SessionStore:
                                         yield {'type': 'image_status', 'action': call['name']}
                         elif mode == "messages":
                             chunk, metadata = payload
+                            if getattr(chunk, "tool_call_chunks", None):
+                                mark_tool_use()
                             if metadata.get("langgraph_node") == "model" and isinstance(chunk, AIMessageChunk) and chunk.text:
                                 key = chunk.id or metadata.get("langgraph_step")
                                 if key != active_message:
                                     tail = visible_stream.finish()
                                     if tail:
-                                        yield {"type": "delta", "text": tail}
+                                        yield delta(tail)
                                     active_message = key
                                     yield {"type": "message_start"}
                                 visible = visible_stream.feed(chunk.text)
                                 if visible:
                                     if first_text_ms is None:
                                         first_text_ms = round((perf_counter() - response_started) * 1000)
-                                    yield {"type": "delta", "text": visible}
+                                    yield delta(visible)
                 tail = visible_stream.finish()
                 if tail:
-                    yield {"type": "delta", "text": tail}
+                    yield delta(tail)
             else:
                 result = agent.invoke(value, config=config, context=context)
                 capture_receipts(result)
@@ -396,6 +428,8 @@ class SessionStore:
                         "total_ms": round((perf_counter() - response_started) * 1000),
                     }
                     event = {"type": "done", "answer": display_text(item.messages[-1].text), "writes": deepcopy(item.operation["writes"])}
+                for key in ("prompt", "partial", "retryable"):
+                    item.operation.pop(key, None)
                 self._persist(conversation_id, item)
             if streaming and footer:
                 yield {'type': 'delta', 'text': footer}

@@ -5,6 +5,7 @@
 
 | 文件 | 职责 |
 | --- | --- |
+| reply_stream.py | 独立执行已接收的会话任务，SSE 断开后继续生成并由会话存储提交结果 |
 | api.py | HTTP 边界、Cookie、SSE、管理接口 |
 | main.py / terminal.py / profile_commands.py | CLI 交互与资料命令 |
 | service.py | Agent 工厂与审批参数校验 |
@@ -29,3 +30,5 @@
 - maintenance.py：定时轮换访客问题。旧 HTTP 独立密码登录仅在显式兼容开关开启时可用，CLI 认证仍独立。
 
 GuestQuestions 迁移地区字段，应用 lifespan 启停后台定位线程，api 记录问题时只写入待查询任务。只读列表不暴露原始 IP；后台完成后清除暂存 IP。
+
+voice.py 提供 MiniMax asr-1.0 录音转写和 speech-2.8-turbo 朗读。api.py 的会话语音接口复用 Cookie、会话归属和请求限流。原始录音仅在请求内处理，朗读请求须匹配本会话已有的助手答复。

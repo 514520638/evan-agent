@@ -54,6 +54,81 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         return response
 
+    def test_disconnect_after_first_event_finishes_same_conversation(self):
+        import asyncio
+        from threading import Event
+
+        self.client.post(BASE+'/auth/guest', headers=HEADERS)
+        chat = self.chat()
+        user = self.service.sessions._items[chat].owner
+        path = f'{BASE}/conversations/{chat}/messages'
+        cookie = self.client.cookies.get('evan_agent_session')
+        resume = Event()
+        original = self.service.sessions.events
+
+        def delayed(*args, **kwargs):
+            for event in original(*args, **kwargs):
+                yield event
+                if event['type'] == 'message_start':
+                    assert resume.wait(5)
+
+        async def leave_page():
+            disconnect = asyncio.Event()
+            first = True
+
+            async def receive():
+                nonlocal first
+                if first:
+                    first = False
+                    return {'type':'http.request', 'body':json.dumps({'message':'你是什么模型'}).encode()}
+                await disconnect.wait()
+                return {'type':'http.disconnect'}
+
+            async def send(event):
+                if b'message_start' in event.get('body', b''):
+                    disconnect.set()
+
+            scope = {'type':'http', 'asgi':{'version':'3.0','spec_version':'2.3'}, 'method':'POST',
+                     'scheme':'http','path':path,'query_string':b'', 'http_version':'1.1',
+                     'headers':[(b'content-type', b'application/json'), (b'x-agent-request', b'1'),
+                                (b'cookie', f'evan_agent_session={cookie}'.encode())]}
+            try:
+                await asyncio.wait_for(self.app(scope, receive, send), 3)
+                self.assertTrue(disconnect.is_set())
+                self.assertTrue(self.service.sessions.operation_for(user, chat)['running'])
+            finally:
+                resume.set()
+            for _ in range(200):
+                if not self.service.sessions.operation_for(user, chat)['running']:
+                    return
+                await asyncio.sleep(.01)
+            self.fail('Disconnected turn did not finish')
+
+        with patch.object(self.service.sessions, 'events', delayed):
+            asyncio.run(leave_page())
+        base = f'{BASE}/conversations/{chat}'
+        self.assertEqual(self.client.get(base+'/status').json()['operation']['status'], 'completed')
+        messages = self.client.get(base).json()['messages']
+        self.assertEqual([m['role'] for m in messages], ['user','assistant'])
+        self.assertIn('模型', messages[1]['content'])
+
+    def test_voice_is_scoped_to_visible_replies_and_current_session(self):
+        self.login()
+        chat = self.chat()
+        base = f'{BASE}/conversations/{chat}/voice'
+        self.service.sessions._items[chat].messages.append(AIMessage(content='这是一段回复。'))
+        with patch('evan_agent.voice.narrate', return_value=b'audio') as narrate:
+            reply = self.client.post(base+'/read', headers=HEADERS, json={'text': '这是一段回复。'})
+            self.assertEqual(reply.content, b'audio')
+            self.assertEqual(reply.headers['content-type'], 'audio/mpeg')
+            self.assertEqual(self.client.post(base+'/read', headers=HEADERS, json={'text':'任意文本'}).status_code, 404)
+            self.assertEqual(self.client.post(base+'/transcribe', headers=HEADERS, content=b'invalid').status_code, 400)
+            self.client.post(BASE+'/auth/logout', headers=HEADERS)
+            self.client.post(BASE+'/auth/guest', headers=HEADERS)
+            self.assertEqual(self.client.post(base+'/read', headers=HEADERS, json={'text':'这是一段回复。'}).status_code, 403)
+            self.assertEqual(self.client.post(base+'/transcribe', headers=HEADERS, content=b'audio').status_code, 403)
+            narrate.assert_awaited_once()
+
     def test_delete_chat_removes_pending_checkpoint_and_denies_cross_identity(self):
         self.login()
         chat = self.chat()
