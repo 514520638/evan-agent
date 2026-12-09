@@ -47,6 +47,7 @@ class NarrationBody(BaseModel):
 
 
 class PolicyApproval(BaseModel):
+    visibility: Literal["private", "public"] | None = None
     effective_on: date | None = None
     expires_on: date | None = None
     insurer: str | None = Field(default=None,max_length=200)
@@ -555,7 +556,7 @@ def create_app(service=None):
     @app.post(PREFIX + '/policies/{key}/confirm')
     def confirm_policy(key: str, body: PolicyApproval, request: Request):
         try: policies.confirm(identity(request),key,body.title,body.note,
-                             body.effective_on and body.effective_on.isoformat(),body.expires_on and body.expires_on.isoformat(),body.insurer,body.category)
+                             body.effective_on and body.effective_on.isoformat(),body.expires_on and body.expires_on.isoformat(),body.insurer,body.category,body.visibility)
         except LookupError: raise HTTPException(404,'原件不存在') from None
         return {'status':'confirmed'}
 

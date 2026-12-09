@@ -30,10 +30,28 @@ class PolicyTests(unittest.TestCase):
             self.assertIn('旅游期间',hits[0]['excerpt'])
             self.assertEqual(store.document(owner,key)[1].read_bytes(),text.encode())
             guest=AuthContext.guest()
-            for func,args in [(store.list,()),(store.document,(key,)),(store.match,('头晕',)),(store.confirm,(key,'x','x')),(store.remove,(key,)),(store.import_file,('x.txt',b'x'))]:
+            self.assertFalse(store.match(guest,'头晕')['matches'])
+            store.confirm(owner,key,'公开测试','头晕',visibility='public')
+            self.assertTrue(store.match(guest,'头晕')['matches'])
+            store.confirm(owner,key,'公开测试','头晕',visibility='private')
+            self.assertFalse(store.match(guest,'头晕')['matches'])
+            for func,args in [(store.list,()),(store.document,(key,)),(store.confirm,(key,'x','x')),(store.remove,(key,)),(store.import_file,('x.txt',b'x'))]:
                 with self.assertRaises(PermissionError):func(guest,*args)
             store.remove(owner,key)
             self.assertEqual(store.match(owner,'头晕')['total_candidates'],0)
+
+    def test_guest_project_question_returns_multiple_public_resume_entries(self):
+        with TemporaryDirectory() as root:
+            owner = AuthContext('test','owner','owner',time.monotonic()+120)
+            store = Policies(Path(root)/'docs.db')
+            for title, visibility in [('对外简历','public'), ('内部简历','private')]:
+                body = f'{title} 项目经历：课程平台。\n项目职责：交付个人博客。'
+                key = store.import_file(owner,title+'.txt',body.encode())['id']
+                store.confirm(owner,key,title,'',visibility=visibility)
+            hits = store.match(AuthContext.guest(),'你做过哪些项目')['matches']
+            self.assertEqual({h['policy'] for h in hits}, {'对外简历'})
+            self.assertTrue(any('课程平台' in h['excerpt'] for h in hits))
+            self.assertTrue(any('个人博客' in h['excerpt'] for h in hits))
 
     def test_word_and_excel_extract_locations(self):
         for ext,filename,xml in [

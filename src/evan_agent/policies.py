@@ -28,6 +28,10 @@ GROUPS = [
 SIGNALS = ('保险责任','保单','保险条款','保险合同','附加险','被保险人','投保人','保险金','承保','insurance policy')
 
 
+def asks_for_projects(query):
+    return any(term in query.lower() for term in ('项目', '作品集', '做过什么', 'project', 'portfolio'))
+
+
 def validity(start,end):
     today=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
     if end and end<today:return '已过期'
@@ -48,6 +52,8 @@ class Policies:
 
             # 旧档案的历史更新时间未知，留空，不编造导入日期。
             columns={r[1] for r in db.execute('PRAGMA table_info(policies)')}
+            if 'visibility' not in columns:
+                db.execute("ALTER TABLE policies ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private','public'))")
             for field in ('updated_at','effective_on','expires_on','insurer','category'):
                 if field not in columns:
                     db.execute(f'ALTER TABLE policies ADD COLUMN {field} TEXT')
@@ -127,7 +133,7 @@ class Policies:
         require_owner(user)
         with closing(private_connection(self.path)) as db:
             db.row_factory=sqlite3.Row
-            return [dict(r,validity=validity(r["effective_on"],r["expires_on"])) for r in db.execute('SELECT id,name,title,state,note,updated_at,effective_on,expires_on,insurer,category FROM policies ORDER BY rowid DESC')]
+            return [dict(r,validity=validity(r["effective_on"],r["expires_on"])) for r in db.execute('SELECT id,name,title,state,note,updated_at,effective_on,expires_on,insurer,category,visibility FROM policies ORDER BY rowid DESC')]
 
     def preview(self,user,key):
         """给本人展示从原件实际读到的内容，方便在确认前检查解析质量。"""
@@ -200,7 +206,7 @@ class Policies:
                               (json.dumps(rows,ensure_ascii=False),key)).rowcount:raise LookupError()
         return self.preview(user,key)
 
-    def confirm(self,user,key,title,note,effective_on=None,expires_on=None,insurer=None,category=None):
+    def confirm(self,user,key,title,note,effective_on=None,expires_on=None,insurer=None,category=None,visibility=None):
         require_owner(user)
         if effective_on and expires_on and effective_on>expires_on:
             raise ValueError('到期日期不能早于生效日期')
@@ -209,7 +215,7 @@ class Policies:
             if not row:raise LookupError()
             if not title.strip() or (not json.loads(row[0]) and not note.strip()):
                 raise ValueError('请填写名称；未提取到文字的文件还需补录条款')
-            db.execute("UPDATE policies SET title=?,note=?,effective_on=?,expires_on=?,insurer=?,category=?,updated_at=CURRENT_TIMESTAMP,state='confirmed' WHERE id=?",(title.strip(),note.strip(),effective_on,expires_on,insurer,category,key))
+            db.execute("UPDATE policies SET title=?,note=?,effective_on=?,expires_on=?,insurer=?,category=?,visibility=COALESCE(?,visibility),updated_at=CURRENT_TIMESTAMP,state='confirmed' WHERE id=?",(title.strip(),note.strip(),effective_on,expires_on,insurer,category,visibility,key))
 
     def remove(self,user,key):
         require_owner(user)
@@ -218,29 +224,38 @@ class Policies:
         if removed:(self.originals/key).unlink(missing_ok=True)
 
     def match(self,user,query):
-        require_owner(user)
+        guest = user.role == 'guest'
+        if not guest:
+            require_owner(user)
         terms={w for group in GROUPS if any(w in query for w in group) for w in group}
         terms.update(re.findall(r'[a-z0-9]{2,}',query.lower()))
         terms.update(query[i:i+2] for i in range(len(query)-1) if re.fullmatch('[一-龥]{2}',query[i:i+2]))
+        projects = asks_for_projects(query)
+        if projects:
+            terms.update(('项目', '项目经历', '项目经验', '项目职责', '项目描述', '项目负责人', 'portfolio', 'project'))
         hits=[]
         with closing(private_connection(self.path)) as db:
-            for key,title,raw,note,start,end in db.execute("SELECT id,title,passages,note,effective_on,expires_on FROM policies WHERE state='confirmed'"):
-                best=None
+            for key,title,raw,note,start,end in db.execute("SELECT id,title,passages,note,effective_on,expires_on FROM policies WHERE state='confirmed' AND (? = 0 OR visibility='public')", (int(guest),)):
+                candidates=[]
                 for loc,text in [*json.loads(raw),('本人补录',note),('档案名称',title)]:
-                    for start in range(0,len(text),320):
-                        chunk=text[start:start+420]
+                    # 项目名称、职责、成果常在相邻段落；列表问题保留更多上下文。
+                    width, stride = (1400, 1200) if projects else (420, 320)
+                    for offset in range(0,len(text),stride):
+                        chunk=text[offset:offset+width]
                         score=sum(len(t) for t in terms if t in chunk.lower())
-                        if score and (best is None or score>best[0]):
-                            best=(score,loc,chunk)
-                if best:hits.append((best[0],dict(id=key,policy=title,effective_on=start,expires_on=end,validity=validity(start,end),source=best[1],excerpt=best[2])))
+                        if score:
+                            candidates.append((score,loc,chunk))
+                candidates.sort(key=lambda item: -item[0])
+                for score,loc,chunk in candidates[:6 if projects else 1]:
+                    hits.append((score,dict(id=key,policy=title,effective_on=start,expires_on=end,validity=validity(start,end),source=loc,excerpt=chunk)))
         hits.sort(key=lambda pair:-pair[0])
-        return {'matches':[h for _,h in hits[:12]],'total_candidates':len(hits)}
+        return {'matches':[h for _,h in hits[:12]],'total_candidates':len({hit['id'] for _,hit in hits})}
 
 
 def benefits_tool(store):
     @tool
     def search_personal_archive(event: str,runtime: ToolRuntime[AuthContext]) -> dict:
-        """查询本人已确认的私有档案，如毕业证、学历、劳动合同、保险及补充记录。当档案能帮助本人获取个性化建议时主动按主题和近义词查询，引用原文位置。"""
+        """查询当前身份可见的已确认档案（访客仅可检索公开档案），如毕业证、学历、劳动合同、保险及补充记录。当档案能帮助本人获取个性化建议时主动按主题和近义词查询，引用原文位置。"""
         return store.match(runtime.context,event[:500])
     @tool
     def list_archive_files(runtime: ToolRuntime[AuthContext], filename: str = "", offset: int = 0) -> dict:
