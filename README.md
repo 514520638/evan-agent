@@ -241,7 +241,7 @@ general 分类、private 可见范围、draft 状态、manual 来源。公开范
 
 搜索片段每条最多 1600 字符，围绕首个命中词选取；详情工具每页最多 4000 字符，
 可按 next_offset 继续读取。空关键词用于分页浏览可见资料。实际工具调用受
-现有每轮模型／工具限额约束，不能保证一次遍历所有资料。
+每轮模型调用限额约束，不能保证一次遍历所有资料。
 
 目前是关键词检索，不是向量语义检索，不自动分词或扩展同义词。两个中文字
 可以匹配，`%` 和 `_` 按普通字符处理。模型可以换关键词重试，但仍可能漏检。
@@ -289,19 +289,17 @@ general 分类、private 可见范围、draft 状态、manual 来源。公开范
 | `AuditedSummarizationMiddleware`（继承官方 `SummarizationMiddleware`） | 历史约 6,000 Token 时压缩早期消息，保留近期 10 条消息 |
 | `AuditMiddleware` | 记录每轮关联 ID、聊天 ID、身份类型、耗时、调用数量、模型 Token 用量与异常类型 |
 | `ModelCallLimitMiddleware` | 每轮最多执行 6 次模型节点调用，达到限制后结束该轮 |
-| `ToolCallLimitMiddleware` | 每轮最多允许 8 次工具调用；超限时结束该轮，不执行该批尚未开始的工具 |
 
 原有 `LifecycleMiddleware` 可用于调试；CLI 流式模式默认关闭终端阶段日志以避免打断回复，文件审计继续启用。已注册个人资料搜索和详情
-工具，工具限额及工具审计会在模型调用它们时生效。可在 `.env` 覆盖默认值：
+工具，工具审计会在模型调用它们时生效。可在 `.env` 覆盖默认值：
 
 ```dotenv
 SUMMARY_TRIGGER_TOKENS=6000
 SUMMARY_KEEP_MESSAGES=10
 MODEL_RUN_LIMIT=6
-TOOL_RUN_LIMIT=8
 ```
 
-四个值均须为正整数。调用限额按每次 `invoke` 重置，不限制整个聊天的累计轮数。
+三个值均须为正整数。调用限额按每次 `invoke` 重置，不限制整个聊天的累计轮数。
 限额不包含模型 SDK 内部重试或额外的摘要请求，因此不等同于账单请求次数上限。
 
 摘要使用同一个 MiniMax 模型，会额外消耗额度；Token 阈值是近似估算，

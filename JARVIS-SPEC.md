@@ -61,7 +61,7 @@ L1 适配层   模型 / 存储 / 调度器 / 事件总线 / 通道
 | D3 | 记忆 | 会话状态 / 长期事实 / 语义召回 | L1+L3 | `checkpointer`（会话）、`store`（长期 KV）、`SummarizationMiddleware`（上下文压缩） | 事实抽取器、SQLite FTS5 检索层 |
 | D4 | 能力（工具） | 文件 / Shell / 网页 / API / 业务操作 | L2 | `@tool`、`ShellToolMiddleware`、`FilesystemFileSearchMiddleware` | 业务工具、工具注册表、风险标签 |
 | D5 | 感知与触发 | 世界变化 → Event | L1 | — | 文件轮询、监控轮询、Webhook 入口 |
-| D6 | 调度与运行时 | 定时/周期任务、后台队列、超时 | L1 | `ModelCallLimitMiddleware`、`ToolCallLimitMiddleware` | 调度器、任务持久化、后台执行 |
+| D6 | 调度与运行时 | 定时/周期任务、后台队列、超时 | L1 | `ModelCallLimitMiddleware` | 调度器、任务持久化、后台执行 |
 | D7 | 安全与权限 | 危险操作分级、拦截、审批、沙箱、审计 | L3 | `HumanInTheLoopMiddleware`（审批中断）、`ShellToolMiddleware`+`ExecutionPolicy`（沙箱）、`PIIMiddleware`（脱敏） | 风险分级表、路径沙箱校验、审计流水 |
 | D8 | 观测与成本 | 每轮 trace、工具记录、token/成本 | L3 | `ModelCallLimitMiddleware`（限流）、langsmith（可选） | trace 落盘、成本统计、决策链记录 |
 | D9 | 主动性与汇报 | 主动提醒、简报、异常通知 | L4+L5 | — | 触发策略、推送通道、定时简报 |
@@ -108,7 +108,7 @@ L1 适配层   模型 / 存储 / 调度器 / 事件总线 / 通道
 
 ### D6 调度与运行时（L1）
 
-- 限流：`ModelCallLimitMiddleware(thread_limit=8)`、`ToolCallLimitMiddleware(thread_limit=3)`（注意没有 `limit=` 这个参数名）。
+- 限流：`ModelCallLimitMiddleware(run_limit=6)`（注意没有 `limit=` 这个参数名）。
 - 定时/周期任务：自己写（threading + heapq + SQLite 持久化），无 apscheduler。
 - 任务状态机 pending→running→done/failed，启动时把 running 复位为 pending。
 

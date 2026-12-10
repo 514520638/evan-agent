@@ -108,20 +108,20 @@ class MiddlewareTests(unittest.TestCase):
         self.assertEqual(len([e for e in self.events() if e['event'] == 'model.end']), 2)
         self.assertEqual([e['model_calls'] for e in self.events() if e['event'] == 'agent.end'], [1, 1])
 
-    def test_tool_limit_blocks_excess_batch(self):
+    def test_search_can_exceed_former_batch_and_per_tool_limits(self):
         executions = []
         @tool
-        def ping() -> str:
-            """返回本地固定结果。"""
+        def web_search() -> str:
+            """模拟联网搜索，无外部请求。"""
             executions.append(1)
-            return "pong"
+            return "ok"
         model = ToolModel(responses=[AIMessage(content="", tool_calls=[
-            {"name": "ping", "args": {}, "id": f"call-{i}", "type": "tool_call"} for i in range(2)
-        ])])
-        result = self.agent(model, MiddlewareSettings(tool_run_limit=1), [ping]).invoke(
-            {"messages": [HumanMessage(content="调用两次工具")]}, context=self.context)
-        self.assertEqual(executions, [])
-        self.assertTrue(result['messages'][-1].text)
+            {"name": "web_search", "args": {}, "id": f"call-{i}", "type": "tool_call"} for i in range(9)
+        ]), AIMessage(content="完成")])
+        result = self.agent(model, tools=[web_search]).invoke(
+            {"messages": [HumanMessage(content="查询资料")]}, context=self.context)
+        self.assertEqual(len(executions), 9)
+        self.assertEqual(result['messages'][-1].text, "完成")
 
     def test_async_agent_audit(self):
         model = FakeMessagesListChatModel(responses=[AIMessage(content="回复")])

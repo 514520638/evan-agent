@@ -13,7 +13,7 @@ import warnings
 
 from langchain.agents.middleware import (
     AgentMiddleware, AgentState, ModelCallLimitMiddleware,
-    SummarizationMiddleware, ToolCallLimitMiddleware, HumanInTheLoopMiddleware,
+    SummarizationMiddleware, HumanInTheLoopMiddleware,
 )
 from typing_extensions import NotRequired
 
@@ -25,12 +25,11 @@ DEFAULT_AUDIT_DIR = Path(__file__).resolve().parents[2] / ".local" / "audit"
 
 @dataclass(frozen=True)
 class MiddlewareSettings:
-    """所有限额均为正数，模型与工具限制作用于单次 invoke。"""
+    """所有限额均为正数，模型调用限制作用于单次 invoke。"""
 
     summary_tokens: int = 6000
     summary_keep_messages: int = 10
     model_run_limit: int = 6
-    tool_run_limit: int = 8
 
     def __post_init__(self):
         if any(type(value) is not int or value <= 0 for value in vars(self).values()):
@@ -43,10 +42,9 @@ class MiddlewareSettings:
                 summary_tokens=int(os.getenv("SUMMARY_TRIGGER_TOKENS", "6000")),
                 summary_keep_messages=int(os.getenv("SUMMARY_KEEP_MESSAGES", "10")),
                 model_run_limit=int(os.getenv("MODEL_RUN_LIMIT", "6")),
-                tool_run_limit=int(os.getenv("TOOL_RUN_LIMIT", "8")),
             )
         except ValueError:
-            raise ValueError("请检查 SUMMARY_TRIGGER_TOKENS、SUMMARY_KEEP_MESSAGES、MODEL_RUN_LIMIT、TOOL_RUN_LIMIT，均须为正整数。") from None
+            raise ValueError("请检查 SUMMARY_TRIGGER_TOKENS、SUMMARY_KEEP_MESSAGES、MODEL_RUN_LIMIT，均须为正整数。") from None
 
 
 class AuditState(AgentState):
@@ -268,7 +266,6 @@ def build_middleware(model, settings: MiddlewareSettings | None = None,
         # before_model 正序：先检查上限，避免达到上限后继续付费生成摘要。
         ModelCallLimitMiddleware(run_limit=settings.model_run_limit, exit_behavior="end"),
         AuditedSummarizationMiddleware(model, writer, settings),
-        # after_model 逆序执行：末尾的工具限额先检查，再暂停待写入记忆。
         HumanInTheLoopMiddleware(
             interrupt_on={
                 "save_personal_memory": {"allowed_decisions": ["approve", "edit", "reject"]},
@@ -277,10 +274,4 @@ def build_middleware(model, settings: MiddlewareSettings | None = None,
             interrupt_mode="batched",
             description_prefix="长期记忆写入前，请补充并确认内容、公开范围和发布状态",
         ),
-        # after_model 逆序：先执行工具上限检查，超限结束本轮且不执行待定工具。
-        ToolCallLimitMiddleware(run_limit=settings.tool_run_limit, exit_behavior="end"),
-        # 单独限制搜索入口；供应商单次请求内部检索次数由供应商控制。
-        ToolCallLimitMiddleware(tool_name="generate_image", run_limit=1, exit_behavior="continue"),
-        ToolCallLimitMiddleware(tool_name="analyze_image", run_limit=2, exit_behavior="continue"),
-        ToolCallLimitMiddleware(tool_name="web_search", run_limit=2, exit_behavior="continue"),
     ]
