@@ -231,9 +231,9 @@ class SessionStore:
         with self._lock:
             item = self._get(identity, conversation_id)
             operation = item.operation
-            if operation and (summary or operation["status"] != "interrupted"):
+            if operation and (summary or operation["status"] not in {"running", "interrupted"}):
                 operation = {k: v for k, v in operation.items() if k not in {"prompt", "partial", "retryable"}}
-            return {"running": item.busy, "operation": deepcopy(operation)}
+            return {"running": item.busy, "partial_length": len((item.operation or {}).get("partial", "")), "operation": deepcopy(operation)}
 
     def save_review_draft(self, identity, conversation_id, approval_id, decisions):
         """暂存审批表单，不恢复 Agent，也不写个人资料；最终提交仍需确认。"""

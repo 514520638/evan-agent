@@ -18,15 +18,19 @@ from evan_agent.images import ImageStore, build_image_tools
 from evan_agent.web_search import web_search, search_enabled
 
 
-def build_agent(knowledge, sessions):
+def chat_model():
     """终端与 HTTP 共用模型、工具、中间件和 checkpoint 装配。"""
     key = os.getenv('MINIMAX_API_KEY', '').strip()
     if not key or key == 'your-minimax-key-here':
         raise ValueError('请配置 MINIMAX_API_KEY。')
     name = (os.getenv('MODEL') or 'MiniMax-M4').strip()
-    model = ChatAnthropic(model=name, api_key=key,
+    return ChatAnthropic(model=name, api_key=key,
                           base_url=(os.getenv('MINIMAX_BASE_URL') or 'https://api.minimax.cn/anthropic').strip(),
                           max_tokens=token_budget("AGENT_CHAT_MAX_TOKENS", 4096), timeout=60, max_retries=1)
+
+
+def build_agent(knowledge, sessions):
+    model = chat_model()
     policies = Policies(knowledge.path.parent / "policies.sqlite3")
     return create_agent(model=model, tools=[*benefits_tool(policies), *build_knowledge_tools(knowledge), *build_image_tools(ImageStore(knowledge.path.parent, sessions)), blog_taxonomy, make_publish_tool(model, knowledge.path.parent), *([web_search] if search_enabled() else [])],
                         middleware=build_middleware(model, lifecycle_logs=False, policies=policies),

@@ -126,6 +126,11 @@ class PersistenceTests(unittest.TestCase):
         events = self.store.events(None, owner, chat, question)
         next(events)
         visible = next(events)['text']
+        live = self.client.get(url).json()
+        self.assertTrue(live['running'])
+        self.assertEqual(live['operation']['prompt'], question)
+        self.assertEqual(live['operation']['partial'], visible)
+        self.assertEqual(self.client.get(url+'/status').json()['partial_length'],len(visible))
         events.close()
         self.restart(self.client.cookies)
         op = self.client.get(url).json()['operation']

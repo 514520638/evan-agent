@@ -53,6 +53,37 @@ class PolicyTests(unittest.TestCase):
             self.assertTrue(any('课程平台' in h['excerpt'] for h in hits))
             self.assertTrue(any('个人博客' in h['excerpt'] for h in hits))
 
+    def test_old_empty_pdf_is_repaired_and_incident_finds_source_page(self):
+        import sqlite3
+        from unittest.mock import patch
+        with TemporaryDirectory() as root:
+            owner = AuthContext('test','owner','owner',time.monotonic()+120)
+            store = Policies(Path(root)/'test.db')
+            with patch.object(store, 'extract_path', return_value=[]):
+                key = store.import_file(owner,'保单.pdf',b'fixture')['id']
+            store.confirm(owner,key,'赠险','随车赠送')
+            with sqlite3.connect(store.path) as db:
+                db.execute('UPDATE policies SET clause_index=NULL WHERE id=?',(key,))
+            with patch.object(store,'extract_path',return_value=[['第4页','意外医疗：骨折可申请保险金。']]):
+                store.rebuild_legacy_indexes()
+            hit = store.match(owner,'我昨天崴脚了')['matches'][0]
+            self.assertEqual(hit['source'],'第4页')
+            self.assertIn('骨折',hit['excerpt'])
+            self.assertFalse(store.match(AuthContext.guest(),'崴脚')['matches'])
+
+    def test_reader_preserves_full_section_and_neighboring_exception(self):
+        with TemporaryDirectory() as root:
+            owner=AuthContext('test','owner','owner',time.monotonic()+120)
+            store=Policies(Path(root)/'test.db')
+            lines=['示例正文']*7+['第八处'+('甲'*900)+'末尾金额','续条：责任免除']
+            key=store.import_file(owner,'条款.txt','\n'.join(lines).encode())['id']
+            store.confirm(owner,key,'条款','')
+            page=store.preview(owner,key,7)
+            self.assertEqual(page['current'],['第8行',lines[7]])
+            text=store.read(owner,key,0,'第8行')['content']
+            self.assertIn('末尾金额',text)
+            self.assertIn('续条：责任免除',text)
+
     def test_word_and_excel_extract_locations(self):
         for ext,filename,xml in [
             ('.docx','word/document.xml','<doc><p><r><t>保险责任</t></r></p></doc>'),

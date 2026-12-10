@@ -5,6 +5,12 @@ import Vision
 
 let path = CommandLine.arguments[1]
 guard let pdf = PDFDocument(url: URL(fileURLWithPath: path)) else { exit(1) }
+if CommandLine.arguments.dropFirst(2).first == "--text" {
+    guard !pdf.isLocked || pdf.unlock(withPassword: ""), pdf.pageCount <= 300 else { exit(1) }
+    let pages = (0..<pdf.pageCount).map { pdf.page(at:$0)?.string ?? "" }
+    FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject:pages))
+    exit(0)
+}
 var result: [String:String] = [:]
 for number in CommandLine.arguments.dropFirst(2) {
     try autoreleasepool {

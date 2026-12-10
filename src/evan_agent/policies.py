@@ -23,9 +23,25 @@ GROUPS = [
     ('头晕','眩晕','头昏','晕车','晕厥'), ('摔倒','摔伤','跌倒','骨折','意外伤害'),
     ('撞车','追尾','交通事故','车祸'), ('住院','住院医疗','入院'), ('门诊','就诊','看病'),
     ('学历','学位','毕业','院校','大学','专业'), ('公司合同','劳动合同','劳动协议','聘用','试用期'),
+    ('扭伤','崴脚','骨折','摔伤','意外医疗'), ('交通事故','被撞','追尾','车祸','交通意外'),
+    ('裁员','辞退','解除劳动合同','经济补偿'), ('加班','延时工作','劳动报酬'), ('报销','医疗费用','赔付','免赔额'),
     ('旅行','旅游','旅途','出游'), ('航班取消','航班延误','飞机晚点'),
 ]
 SIGNALS = ('保险责任','保单','保险条款','保险合同','附加险','被保险人','投保人','保险金','承保','insurance policy')
+
+
+def clause_pages(rows):
+    """原文派生的条款索引。保留位置、触发词和上下文，答案可以回查原件。"""
+    pages = []
+    markers = ('保险责任','保障范围','免责','责任免除','除外','等待期','免赔','申请材料','索赔','解除','违约','补偿','赔偿','给付','保险金额','意外')
+    for location, text in rows:
+        for offset in range(0, len(text), 400):
+            excerpt = text[offset:offset+540]
+            tags = [word for word in markers if word in excerpt]
+            tags.extend(group[0] for group in GROUPS if any(word in excerpt for word in group))
+            if tags:
+                pages.append(dict(source=location, tags=sorted(set(tags)), excerpt=excerpt))
+    return json.dumps(pages,ensure_ascii=False)
 
 
 def asks_for_projects(query):
@@ -52,8 +68,17 @@ class Policies:
 
             # 旧档案的历史更新时间未知，留空，不编造导入日期。
             columns={r[1] for r in db.execute('PRAGMA table_info(policies)')}
+            if 'clause_index' not in columns:
+                db.execute('ALTER TABLE policies ADD COLUMN clause_index TEXT')
             if 'visibility' not in columns:
                 db.execute("ALTER TABLE policies ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private','public'))")
+            if 'wiki_revision' not in columns:
+                db.execute('ALTER TABLE policies ADD COLUMN wiki_revision INTEGER NOT NULL DEFAULT 0')
+                db.execute('ALTER TABLE policies ADD COLUMN wiki_json TEXT')
+                db.execute('ALTER TABLE policies ADD COLUMN wiki_retry INTEGER NOT NULL DEFAULT 0')
+            db.execute("""CREATE TRIGGER IF NOT EXISTS archive_wiki_dirty AFTER UPDATE OF
+                passages,title,note,state,category,insurer,effective_on,expires_on ON policies
+                BEGIN UPDATE policies SET wiki_revision=wiki_revision+1,wiki_json=NULL,wiki_retry=0 WHERE id=NEW.id; END""")
             for field in ('updated_at','effective_on','expires_on','insurer','category'):
                 if field not in columns:
                     db.execute(f'ALTER TABLE policies ADD COLUMN {field} TEXT')
@@ -104,8 +129,8 @@ class Policies:
                 existing=db.execute('SELECT id,passages FROM policies WHERE digest=?',(digest,)).fetchone()
                 if existing:return self.receipt(existing[0],json.loads(existing[1]),True)
                 os.replace(path,target)
-                db.execute('INSERT INTO policies(id,digest,name,title,state,passages,original,note,updated_at) VALUES (?,?,?,?,?,?,NULL,?,CURRENT_TIMESTAMP)',
-                           (key,digest,name,Path(name).stem,'draft',json.dumps(rows,ensure_ascii=False),''))
+                db.execute('INSERT INTO policies(id,digest,name,title,state,passages,original,note,updated_at,clause_index) VALUES (?,?,?,?,?,?,NULL,?,CURRENT_TIMESTAMP,?)',
+                           (key,digest,name,Path(name).stem,'draft',json.dumps(rows,ensure_ascii=False),'',clause_pages(rows)))
         except BaseException:
             target.unlink(missing_ok=True)
             raise
@@ -135,16 +160,19 @@ class Policies:
             db.row_factory=sqlite3.Row
             return [dict(r,validity=validity(r["effective_on"],r["expires_on"])) for r in db.execute('SELECT id,name,title,state,note,updated_at,effective_on,expires_on,insurer,category,visibility FROM policies ORDER BY rowid DESC')]
 
-    def preview(self,user,key):
+    def preview(self,user,key,section=0):
         """给本人展示从原件实际读到的内容，方便在确认前检查解析质量。"""
         require_owner(user)
         with closing(private_connection(self.path)) as db:
             row=db.execute('SELECT passages FROM policies WHERE id=?',(key,)).fetchone()
         if not row:raise LookupError()
         passages=json.loads(row[0])
-        selected=[(loc,text) for loc,text in passages if any(w in text.lower() for w in
-                  (*SIGNALS,'附加','赠送','除外责任','免责','等待期'))]
-        return {'count':len(passages),'sample':[[loc,text[:800]] for loc,text in (selected or passages)[:6]]}
+        section = max(0,min(section,len(passages)-1))
+        current = passages[section] if passages else None
+        return {'count':len(passages),'section':section,'current':current,
+                'locations':[loc for loc,_ in passages],
+                'unread':[loc for loc,text in passages if not text.strip()],
+                'sample':[current] if current else []}
 
     def contents(self,user,key):
         """一次读取指定档案的索引，不把其他原件或附件读入内存。"""
@@ -171,15 +199,22 @@ class Policies:
             """,(term,term,max(offset,0))).fetchall()
         return {'files':[dict(r) for r in rows[:20]],'next_offset':offset+20 if len(rows)>20 else None}
 
-    def read(self,user,key,offset):
+    def read(self,user,key,offset,location=""):
         name,title,state,passages=self.contents(user,key)
         if state!='confirmed':
             return {'name':name,'status':'draft','message':'请先在个人档案核对并确认，之后可在聊天中读取正文。'}
-        text='\n'.join(f'【{loc}】{content}' for loc,content in passages)
+        original = [(loc,text) for loc,text in passages if loc not in ('本人确认的信息','本人补录')]
+        missing = [loc for loc,text in original if not text.strip()]
+        if location:
+            position = next((i for i,(loc,_) in enumerate(original) if loc == location),None)
+            if position is None:
+                return {'name':name,'message':'未找到该位置，请使用检索结果中的来源位置。'}
+            passages = original[max(0,position-1):position+2]
+        text='\n'.join(f'【{loc}】{content or "本页未提取到文字，需核对原件"}' for loc,content in passages)
         offset=max(offset,0)
         end=offset+6000
         return {'name':name,'title':title,'content':text[offset:end],
-                'readable':bool(text),'next_offset':end if end<len(text) else None}
+                'readable':bool(text),'original_has_text':any(t.strip() for _,t in original),'unread_locations':missing,'total_chars':len(text),'next_offset':end if end<len(text) else None}
 
     def document(self,user,key):
         require_owner(user)
@@ -202,9 +237,31 @@ class Policies:
         if not rows:raise ValueError('未能识别文字，请确认 PDF 未加密、扫描清晰，或手动补录。')
         require_owner(user)
         with closing(private_connection(self.path)) as db,db:
-            if not db.execute('UPDATE policies SET passages=?,updated_at=CURRENT_TIMESTAMP WHERE id=?',
-                              (json.dumps(rows,ensure_ascii=False),key)).rowcount:raise LookupError()
+            if not db.execute('UPDATE policies SET passages=?,clause_index=?,updated_at=CURRENT_TIMESTAMP WHERE id=?',
+                              (json.dumps(rows,ensure_ascii=False),clause_pages(rows),key)).rowcount:raise LookupError()
         return self.preview(user,key)
+
+    def rebuild_legacy_indexes(self):
+        """启动时逐份修复旧索引；条件更新避免覆盖并发重新识别或恢复已删文件。"""
+        with closing(private_connection(self.path)) as db:
+            keys = db.execute("SELECT id FROM policies WHERE clause_index IS NULL").fetchall()
+            for (key,) in keys:
+                row = db.execute("SELECT name,passages,original FROM policies WHERE id=?", (key,)).fetchone()
+                if not row:
+                    continue
+                name, raw, blob = row
+                rows = json.loads(raw)
+                if not rows and name.lower().endswith('.pdf'):
+                    if blob is None:
+                        rows = self.extract_path(self.originals/key,'.pdf')
+                    else:
+                        with tempfile.NamedTemporaryFile(dir=self.originals) as tmp:
+                            tmp.write(blob)
+                            tmp.flush()
+                            rows = self.extract_path(Path(tmp.name),'.pdf')
+                with db:
+                    db.execute("UPDATE policies SET passages=?,clause_index=? WHERE id=? AND clause_index IS NULL AND passages=?",
+                               (json.dumps(rows,ensure_ascii=False),clause_pages(rows),key,raw))
 
     def confirm(self,user,key,title,note,effective_on=None,expires_on=None,insurer=None,category=None,visibility=None):
         require_owner(user)
@@ -223,6 +280,28 @@ class Policies:
             removed=db.execute('DELETE FROM policies WHERE id=?',(key,)).rowcount
         if removed:(self.originals/key).unlink(missing_ok=True)
 
+    def wiki_topics(self,user,query=''):
+        """按请求身份从可见来源组装主题；不缓存已混合权限的摘要。"""
+        guest=user.role=='guest'
+        if not guest:
+            require_owner(user)
+        topics={}
+        with closing(private_connection(self.path)) as db:
+            rows=db.execute("""SELECT id,title,wiki_json FROM policies WHERE state='confirmed'
+                AND wiki_json IS NOT NULL AND (?=0 OR visibility='public') ORDER BY rowid""",(int(guest),))
+            for key,title,raw in rows:
+                for card in json.loads(raw):
+                    name=card['topic']
+                    topics.setdefault(name,[]).append(dict(**card,id=key,policy=title))
+        if not query:
+            return topics
+        terms={query[i:i+2].lower() for i in range(len(query)-1) if query[i:i+2].strip()==query[i:i+2]}
+        def score(item):
+            name,cards=item
+            words=' '.join([name,*[alias for card in cards for alias in card['aliases']]]).lower()
+            return sum(term in words for term in terms)
+        return dict(sorted((item for item in topics.items() if score(item)), key=score,reverse=True)[:5])
+
     def match(self,user,query):
         guest = user.role == 'guest'
         if not guest:
@@ -235,7 +314,7 @@ class Policies:
             terms.update(('项目', '项目经历', '项目经验', '项目职责', '项目描述', '项目负责人', 'portfolio', 'project'))
         hits=[]
         with closing(private_connection(self.path)) as db:
-            for key,title,raw,note,start,end in db.execute("SELECT id,title,passages,note,effective_on,expires_on FROM policies WHERE state='confirmed' AND (? = 0 OR visibility='public')", (int(guest),)):
+            for key,title,raw,note,start,end,wiki in db.execute("SELECT id,title,passages,note,effective_on,expires_on,clause_index FROM policies WHERE state='confirmed' AND (? = 0 OR visibility='public')", (int(guest),)):
                 candidates=[]
                 for loc,text in [*json.loads(raw),('本人补录',note),('档案名称',title)]:
                     # 项目名称、职责、成果常在相邻段落；列表问题保留更多上下文。
@@ -245,9 +324,33 @@ class Policies:
                         score=sum(len(t) for t in terms if t in chunk.lower())
                         if score:
                             candidates.append((score,loc,chunk))
+                cards = json.loads(wiki) if wiki and not projects else []
+                if cards:
+                    for page in cards:
+                        tags = set(page['tags'])
+                        bonus = sum(len(t) for t in terms if t in tags)
+                        if bonus:
+                            excerpt = page['excerpt']
+                            score = bonus + sum(len(t) for t in terms if t in excerpt)
+                            candidates.append((score,page['source'],excerpt))
                 candidates.sort(key=lambda item: -item[0])
-                for score,loc,chunk in candidates[:6 if projects else 1]:
+                seen = set()
+                limit = 6 if projects else (3 if cards else 1)
+                for score,loc,chunk in candidates:
+                    if (loc,chunk) in seen:
+                        continue
+                    seen.add((loc,chunk))
                     hits.append((score,dict(id=key,policy=title,effective_on=start,expires_on=end,validity=validity(start,end),source=loc,excerpt=chunk)))
+                    if len(seen) >= limit:
+                        break
+        # 将主题定位到各档案的原文证据，保留跨文件来源。
+        for name,cards in self.wiki_topics(user,query).items() if query.strip() else ():
+            by_file={}
+            for card in cards:
+                by_file.setdefault(card['id'],card)
+            for card in by_file.values():
+                hits.append((100,dict(id=card['id'],policy=card['policy'],source=card['source'],
+                                      excerpt=card['excerpt'],topic=name,wiki_summary=card['summary'])))
         hits.sort(key=lambda pair:-pair[0])
         return {'matches':[h for _,h in hits[:12]],'total_candidates':len({hit['id'] for _,hit in hits})}
 
@@ -263,8 +366,8 @@ def benefits_tool(store):
         return store.catalog(runtime.context,filename,offset)
 
     @tool
-    def read_archive_file(file_id: str,runtime: ToolRuntime[AuthContext],offset: int=0) -> dict:
-        """按文件 ID 分页读已确认档案原文。需要完整阅读时按 next_offset 继续。"""
-        try:return store.read(runtime.context,file_id,offset)
+    def read_archive_file(file_id: str,runtime: ToolRuntime[AuthContext],offset: int=0,location: str="") -> dict:
+        """按文件 ID 分页读已确认档案原文。location 可填检索返回的原文位置，连同前后相邻位置核对。完整阅读时留空并按 next_offset 继续。"""
+        try:return store.read(runtime.context,file_id,offset,location)
         except LookupError:return {'error':'未找到这份档案'}
     return [search_personal_archive,list_archive_files,read_archive_file]

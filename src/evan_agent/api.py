@@ -121,9 +121,16 @@ def create_app(service=None):
         maintenance = Maintenance(sessions, service.knowledge, DEFAULT_AUDIT_DIR)
         maintenance.start()
         questions.start()
+        indexing = asyncio.create_task(asyncio.to_thread(policies.rebuild_legacy_indexes))
+        from evan_agent.archive_wiki import maintain_wiki
+        wiki = asyncio.create_task(maintain_wiki(policies.path)) if managed_service and os.getenv('MINIMAX_API_KEY') else None
         try:
             yield
         finally:
+            if wiki:
+                wiki.cancel()
+                await asyncio.gather(wiki,return_exceptions=True)
+            await indexing
             if reply_jobs:
                 await asyncio.gather(*tuple(reply_jobs), return_exceptions=True)
             await anyio.to_thread.run_sync(questions.close)
@@ -516,6 +523,12 @@ def create_app(service=None):
     policies = Policies(service.knowledge.path.parent / 'policies.sqlite3')
     document_slot = BoundedSemaphore(1)
 
+    @app.get(PREFIX + '/policies/wiki')
+    def archive_wiki(request: Request):
+        user=identity(request)
+        require_owner(user)
+        return {'topics':policies.wiki_topics(user)}
+
     @app.get(PREFIX + '/policies')
     def list_policies(request: Request):
         return {'items': policies.list(identity(request))}
@@ -571,8 +584,8 @@ def create_app(service=None):
         finally:document_slot.release()
 
     @app.get(PREFIX + '/policies/{key}/preview')
-    def preview_policy(key: str, request: Request):
-        try: return policies.preview(identity(request),key)
+    def preview_policy(key: str, request: Request, section: int = 0):
+        try: return policies.preview(identity(request),key,section)
         except LookupError: raise HTTPException(404,'原件不存在') from None
 
     @app.get(PREFIX + '/policies/{key}/view')
