@@ -10,7 +10,7 @@ from unittest.mock import Mock
 from langchain.agents import create_agent
 from langchain.agents.middleware import HumanInTheLoopMiddleware
 from langchain_core.language_models.fake_chat_models import FakeListChatModel, FakeMessagesListChatModel
-from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGenerationChunk
 
 from evan_agent.auth import AuthContext
@@ -51,6 +51,26 @@ class StreamingTests(unittest.TestCase):
         self.assertGreater(len(pieces), 1)
         self.assertEqual(answer, '你好世界')
         self.assertEqual(len(sessions.history(identity, chat)), 2)
+
+    def test_reconnect_sees_tool_phase_then_partial_answer(self):
+        store, user = SessionStore(), AuthContext.guest()
+        chat = store.create(user)
+        tool = AIMessage(content='', id='model-step', tool_calls=[{'name':'web_search','args':{},'id':'search'}])
+        def frames(value, **kwargs):
+            yield 'values', {'messages':[tool]}
+            yield 'values', {'messages':[tool, ToolMessage(content='资料',tool_call_id='search')]}
+            yield 'messages', (AIMessageChunk(content='查到了'), {'langgraph_node':'model'})
+            yield 'values', {'messages':[*value['messages'], AIMessage(content='查到了')]}
+        seen = {}
+        for event in store.events(Mock(stream=frames), user, chat, '查一下资料'):
+            snapshot = store.operation_for(user, chat)
+            seen[event['type']] = snapshot['operation'].get('phase')
+            if event['type'] == 'delta':
+                self.assertEqual(snapshot['operation']['partial'], '查到了')
+        self.assertEqual(seen['search_status'], 'searching')
+        self.assertEqual(seen['preparing_status'], 'waiting')
+        self.assertEqual(seen['delta'], 'writing')
+        self.assertFalse(store.operation_for(user,chat)['running'])
 
     def test_partial_failure_does_not_commit_history(self):
         sessions, identity = SessionStore(), AuthContext.guest()

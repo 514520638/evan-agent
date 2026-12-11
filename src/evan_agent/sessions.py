@@ -295,7 +295,7 @@ class SessionStore:
             item.pending = None
             item.busy = True
             item.operation = {"id": approval_id or thread_id, "thread_id": thread_id, "status": "running", "writes": [],
-                              "prompt": original, "partial": "",
+                              "prompt": original, "partial": "", "phase": "waiting",
                               "retryable": approval_id is None and not identity.temporary_document
                               and "/agent-api/" not in original}
             self._persist(conversation_id, item)
@@ -309,11 +309,18 @@ class SessionStore:
             # 在内存中保留可见文本，每两秒落盘一次；异常结束时立即保存最后一段。
             nonlocal last_save
             with self._lock:
+                item.operation["phase"] = "writing"
                 item.operation["partial"] += text
                 if perf_counter() - last_save >= 2:
                     self._persist(conversation_id, item)
                     last_save = perf_counter()
             return {"type": "delta", "text": text}
+
+        def progress(phase):
+            with self._lock:
+                if item.operation.get("phase") != phase:
+                    item.operation["phase"] = phase
+                    self._persist(conversation_id, item)
 
         def mark_tool_use():
             with self._lock:
@@ -339,6 +346,7 @@ class SessionStore:
             active_message = object()
             visible_stream = CitationStream()
             searches_announced = set()
+            active_tools = set()
             # 型号查询直接读与服务装配一致的配置，避免旧对话里的自述覆盖它。
             model_query = approval_id is None and re.fullmatch(
                 r"你(?:现在|当前)?(?:用的|使用的|基于的?)?(?:是)?(?:什么|哪个)(?:大)?模型[？?。！!]*",
@@ -364,13 +372,22 @@ class SessionStore:
                             for message in result.get('messages', []):
                                 if message.id in known_messages:
                                     continue
+                                if isinstance(message, ToolMessage) and message.tool_call_id in active_tools:
+                                    active_tools.remove(message.tool_call_id)
+                                    if not active_tools:
+                                        progress('waiting')
+                                        yield {'type':'preparing_status'}
                                 for call in getattr(message, 'tool_calls', []):
                                     mark_tool_use()
                                     if call.get('name') == 'web_search' and call.get('id') not in searches_announced:
                                         searches_announced.add(call.get('id'))
+                                        active_tools.add(call['id'])
+                                        progress('searching')
                                         yield {'type': 'search_status', 'message': '正在联网搜索…'}
                                     if call.get('name') in ('analyze_image', 'generate_image') and call.get('id') not in searches_announced:
                                         searches_announced.add(call.get('id'))
+                                        active_tools.add(call['id'])
+                                        progress('generating' if call['name']=='generate_image' else 'analyzing')
                                         yield {'type': 'image_status', 'action': call['name']}
                         elif mode == "messages":
                             chunk, metadata = payload
