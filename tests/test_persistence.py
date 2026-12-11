@@ -9,7 +9,7 @@ import time
 
 from fastapi.testclient import TestClient
 from langchain.agents import create_agent
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from evan_agent.auth import AuthContext, AuthStore
 from evan_agent.api import create_app
 from evan_agent.sessions import SessionStore
@@ -143,6 +143,26 @@ class PersistenceTests(unittest.TestCase):
         stale = decode(self.client.post(url+'/messages', headers=H, json=payload))[-1]
         self.assertEqual(stale['code'], 'conflict')
         self.assertEqual(len(self.client.get(url).json()['messages']), 2)
+
+    def test_legacy_summary_is_hidden_and_real_text_survives_reopen(self):
+        self.login()
+        chat = self.client.post(B+'/conversations', headers=H).json()['conversation_id']
+        url = f'{B}/conversations/{chat}'
+        text = 'Here is a summary of the conversation to date:\n\n用户手动输入'
+        item = self.store._items[chat]
+        item.messages = [HumanMessage(content='内部摘要', additional_kwargs={'lc_source':'summarization'}),
+                         HumanMessage(content=text), AIMessage(content='之前的回答')]
+        self.store._persist(chat,item)
+        self.restart(self.client.cookies)
+        self.assertEqual([m['content'] for m in self.client.get(url).json()['messages']], [text, '之前的回答'])
+        self.client.post(url+'/messages', headers=H,json={'message':'你是什么模型'})
+        self.restart(self.client.cookies)
+        rows = self.client.get(url).json()['messages']
+        self.assertEqual(len(rows),4)
+        self.assertEqual([m['content'] for m in rows[:3]], [text,'之前的回答','你是什么模型'])
+        self.client.delete(url+'/messages',headers=H)
+        self.restart(self.client.cookies)
+        self.assertEqual(self.client.get(url).json()['messages'],[])
 
     def test_deleted_chat_and_title_stay_deleted_after_restart(self):
         self.login()

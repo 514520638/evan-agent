@@ -36,6 +36,7 @@ class _Conversation:
     pending: dict | None = None
     busy: bool = False
     operation: dict | None = None
+    transcript: list[dict] | None = None
 
 
 @dataclass(frozen=True)
@@ -72,8 +73,8 @@ class SessionStore:
         self._items: dict[str, _Conversation] = {}
         self._lock = RLock()
         if self.database:
-            for key, owner, messages, pending, operation, was_busy, title in self.database.load():
-                item = _Conversation(AuthContext(**owner), title=title, messages=messages, pending=pending, operation=operation)
+            for key, owner, messages, pending, operation, was_busy, title, transcript in self.database.load():
+                item = _Conversation(AuthContext(**owner), title=title, messages=messages, pending=pending, operation=operation, transcript=transcript)
                 if was_busy and (operation or {}).get('status') == 'running':
                     # 已在执行中的写入可能已经提交，禁止启动时自动恢复／重放。
                     if operation and operation.get('thread_id'):
@@ -84,9 +85,9 @@ class SessionStore:
                 self._items[key] = item
                 self._persist(key, item)
 
-    def _persist(self, key, item):
+    def _persist(self, key, item, *, transcript_changed=False):
         if self.database and self._items.get(key) is item:
-            self.database.save(key, item)
+            self.database.save(key, item, transcript_changed=transcript_changed)
 
     def close(self):
         """关闭数据库连接和独占锁，不删除未确认的审批。"""
@@ -143,7 +144,7 @@ class SessionStore:
         self._check_identity(identity)
         with self._lock:
             return [
-                ConversationInfo(key, len(item.messages), item.title)
+                ConversationInfo(key, len(self._visible_messages(item)), item.title)
                 for key, item in self._items.items()
                 if self._same_identity(item.owner, identity)
             ]
@@ -167,6 +168,20 @@ class SessionStore:
             self._get(identity, conversation_id)
             return deepcopy(item.messages)
 
+    @staticmethod
+    def _visible_messages(item):
+        if item.transcript is not None:
+            return item.transcript
+        # 旧库只有模型上下文。按 LangChain 来源标记过滤，保留用户自己粘贴的同名文本。
+        return [{'role':'user' if m.type == 'human' else 'assistant',
+                 'content':m.text if m.type == 'human' else display_text(m.text)}
+                for m in item.messages if m.type in ('human','ai') and m.text
+                and m.additional_kwargs.get('lc_source') != 'summarization']
+
+    def visible_history(self, identity, conversation_id):
+        with self._lock:
+            return deepcopy(self._visible_messages(self._get(identity,conversation_id)))
+
     def clear(self, identity: AuthContext, conversation_id: str) -> None:
         """清空指定聊天内容，保留该聊天 ID。"""
         item = self._get(identity, conversation_id)
@@ -180,8 +195,9 @@ class SessionStore:
             if getattr(self, 'images', None):
                 self.images.cleanup(conversation=conversation_id)
             item.messages.clear()
+            item.transcript = []
             item.operation = None
-            self._persist(conversation_id, item)
+            self._persist(conversation_id, item, transcript_changed=True)
 
     def delete(self, identity: AuthContext, conversation_id: str) -> None:
         """删除所属聊天与待审批 checkpoint，禁止删除正在执行的聊天。"""
@@ -421,8 +437,7 @@ class SessionStore:
                     if len(interrupts) != 1:
                         raise ReviewCancelled("审批中断结构异常，已停止本轮。")
                     # 暂停轮次尚未提交到聊天历史，单独提供本轮用户文本供页面刷新展示。
-                    user_message = next((message.text for message in reversed(result.get("messages", []))
-                                         if isinstance(message, HumanMessage)), "")
+                    user_message = original
                     review = {"approval_id": uuid4().hex, "user_message": user_message,
                               **deepcopy(interrupts[0].value)}
                     item.pending = {"thread_id": thread_id, "review": review, "seen_messages": list(known_messages)}
@@ -430,10 +445,11 @@ class SessionStore:
                     paused = True
                     event = {"type": "approval_required", **review}
                 else:
+                    transcript = self._visible_messages(item)
                     item.messages = deepcopy(result["messages"])
                     footer = source_footer(item.messages, known_messages)
+                    last = next(m for m in reversed(item.messages) if isinstance(m, AIMessage))
                     if footer:
-                        last = item.messages[-1]
                         if isinstance(last.content, str):
                             last.content += footer
                         else:
@@ -444,10 +460,12 @@ class SessionStore:
                         "first_text_ms": first_text_ms,
                         "total_ms": round((perf_counter() - response_started) * 1000),
                     }
-                    event = {"type": "done", "answer": display_text(item.messages[-1].text), "writes": deepcopy(item.operation["writes"])}
+                    event = {"type": "done", "answer": display_text(last.text), "writes": deepcopy(item.operation["writes"])}
+                    transcript.extend([{'role':'user','content':original}, {'role':'assistant','content':event['answer']}])
+                    item.transcript = transcript
                 for key in ("prompt", "partial", "retryable"):
                     item.operation.pop(key, None)
-                self._persist(conversation_id, item)
+                self._persist(conversation_id, item, transcript_changed=not paused)
             if streaming and footer:
                 yield {'type': 'delta', 'text': footer}
             yield event

@@ -87,6 +87,11 @@ class MiddlewareTests(unittest.TestCase):
         summaries = [e for e in self.events() if e['event'] == 'summary.end']
         self.assertTrue(summaries)
         self.assertTrue(all(e['conversation_id'] == a for e in summaries))
+        self.assertEqual(store.visible_history(identity, a), [
+            message for _ in range(3) for message in (
+                {'role':'user','content':'本聊天的旧信息。'*80},
+                {'role':'assistant','content':'压缩后的短文本'})
+        ])
         self.assertLess(len(store.history(identity, a)), 6)
         self.assertEqual(len(store.history(identity, b)), 2)
 

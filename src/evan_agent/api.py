@@ -30,7 +30,6 @@ from evan_agent.auth import AuthContext, AuthenticationError, require_owner
 from evan_agent.http_auth import WebSessions, RequestLimits
 from evan_agent.service import AgentService
 from evan_agent.sessions import SessionBusyError
-from evan_agent.citations import display_text
 from evan_agent.images import MAX_UPLOAD, image_capacity
 from PIL import Image
 from evan_agent.knowledge import EntryNotFoundError
@@ -306,11 +305,8 @@ def create_app(service=None):
     @app.get(PREFIX + '/conversations/{conversation_id}')
     def conversation(conversation_id: str, request: Request):
         user = identity(request)
-        history = service.sessions.history(user, conversation_id)
-        # 不把工具结果、thinking 或内部参数通过历史接口直接暴露。
         return {'conversation_id': conversation_id,
-                'messages': [{'role': 'user' if m.type == 'human' else 'assistant', 'content': display_text(m.text) if m.type == 'ai' else m.text}
-                             for m in history if m.type in ('human', 'ai') and m.text],
+                'messages': service.sessions.visible_history(user, conversation_id),
                 'pending': service.sessions.pending_for(user, conversation_id),
                 **service.sessions.operation_for(user, conversation_id)}
 
@@ -420,9 +416,9 @@ def create_app(service=None):
 
     @app.post(PREFIX + '/conversations/{conversation_id}/voice/read')
     async def read_reply(conversation_id: str, body: NarrationBody, request: Request):
-        history = service.sessions.history(identity(request), conversation_id)
+        history = service.sessions.visible_history(identity(request), conversation_id)
         # 仅朗读当前身份能查看的助手回复，禁止把接口当作任意文本配音服务。
-        if not any(m.type == 'ai' and body.text in display_text(m.text) for m in history if m.text):
+        if not any(m['role'] == 'assistant' and body.text in m['content'] for m in history):
             raise HTTPException(404, '未找到可朗读的回复，请刷新会话。')
         throttle(request, 'voice-output', 30)
         if not voice_slots.acquire(blocking=False):
