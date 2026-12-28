@@ -61,8 +61,8 @@ def main() -> None:
         raise SystemExit("请在项目根目录的 .env 中填写 MINIMAX_API_KEY（MiniMax API / 订阅 Key）。")
 
     service = AgentService(auth=auth_store, knowledge=knowledge, sessions=sessions)
-    agent = service.agent
-    model_name = (os.getenv("MODEL") or "MiniMax-M4").strip()
+    from evan_agent.model_settings import settings
+    model_name = settings()['chat']
 
     # 完整消息历史由 SessionStore 按聊天 ID 保存，不再共用一个列表。
     print(f"Evan Agent 已启动（MiniMax / {model_name}）。输入 exit 或 quit 结束对话。")
@@ -145,7 +145,7 @@ def main() -> None:
             output = StreamingPrinter()
             try:
                 # 流式显示主模型文本；完整消息仍在整轮成功后写入当前会话。
-                answer = sessions.invoke(agent, identity, conversation_id, prompt, reviewer=MemoryReviewer(knowledge), on_text=output.write, on_message=output.new_message)
+                answer = sessions.invoke(service.agent, identity, conversation_id, prompt, reviewer=MemoryReviewer(knowledge), on_text=output.write, on_message=output.new_message)
             except ReviewCancelled as error:
                 output.finish()
                 print(error)

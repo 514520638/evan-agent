@@ -56,9 +56,9 @@ def complete_section(model, system, source, budget, check):
         try:
             result = model.bind(max_tokens=budget).invoke(messages)
         except Exception as error:
-            record('博客写作与翻译',error=error)
+            record('博客写作与翻译',error=error,model=getattr(model,'model',None))
             raise
-        record('博客写作与翻译',getattr(result,'usage_metadata',None))
+        record('博客写作与翻译',getattr(result,'usage_metadata',None),model=getattr(model,'model',None))
         text = result.text
         reason = result.response_metadata.get('stop_reason')
         if reason == 'end_turn' and text.rstrip().endswith(_END):

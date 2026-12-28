@@ -94,7 +94,10 @@ class EmbeddingClient:
                 response = client.post(self.base+'/embeddings', headers=headers,
                                        json={'model':self.model,'input':batch})
                 response.raise_for_status()
-                data = sorted(response.json()['data'], key=lambda item:item['index'])
+                payload = response.json()
+                from evan_agent.usage import record
+                record('知识库向量化',payload.get('usage'),model=self.model)
+                data = sorted(payload['data'], key=lambda item:item['index'])
             if [item['index'] for item in data] != list(range(len(batch))):
                 raise ValueError('Embedding 响应数量或顺序错误。')
             for item in data:

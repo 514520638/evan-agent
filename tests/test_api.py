@@ -112,6 +112,19 @@ class ApiTests(unittest.TestCase):
         self.assertEqual([m['role'] for m in messages], ['user','assistant'])
         self.assertIn('模型', messages[1]['content'])
 
+    def test_owner_model_selection_persists_and_rejects_invalid_features(self):
+        from evan_agent.model_settings import settings
+        url = BASE+'/usage/models'
+        with patch('evan_agent.model_settings.DATABASE',Path(self.temp.name)/'models.db'):
+            self.client.post(BASE+'/auth/guest',headers=HEADERS)
+            selected = {'chat':'MiniMax-M3.1-Flash','wiki':'MiniMax-M3'}
+            self.assertEqual(self.client.post(url,headers=HEADERS,json=selected).status_code,403)
+            self.login()
+            self.assertEqual(self.client.post(url,headers=HEADERS,json=selected).status_code,200)
+            self.assertEqual(settings()['wiki'],'MiniMax-M3')
+            self.assertEqual(self.client.post(url,headers=HEADERS,json={'chat':'MiniMax-H3-Image'}).status_code,400)
+            self.assertEqual(settings()['chat'],'MiniMax-M3.1-Flash')
+
     def test_voice_is_scoped_to_visible_replies_and_current_session(self):
         self.login()
         chat = self.chat()

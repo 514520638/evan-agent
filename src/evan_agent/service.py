@@ -5,6 +5,7 @@ from copy import deepcopy
 from langchain.agents import create_agent
 from langchain_anthropic import ChatAnthropic
 
+from evan_agent.model_settings import settings
 from evan_agent.auth import AuthContext, AuthStore, require_owner
 from evan_agent.knowledge import KnowledgeStore
 from evan_agent.knowledge_tools import build_knowledge_tools
@@ -18,22 +19,25 @@ from evan_agent.images import ImageStore, build_image_tools
 from evan_agent.web_search import web_search, search_enabled
 
 
-def chat_model(*,max_retries=1):
+def chat_model(*,max_retries=1, name=None):
     """终端与 HTTP 共用模型、工具、中间件和 checkpoint 装配。"""
     key = os.getenv('MINIMAX_API_KEY', '').strip()
     if not key or key == 'your-minimax-key-here':
         raise ValueError('请配置 MINIMAX_API_KEY。')
-    name = (os.getenv('MODEL') or 'MiniMax-M4').strip()
+    name = name or settings()['chat']
     return ChatAnthropic(model=name, api_key=key,
                           base_url=(os.getenv('MINIMAX_BASE_URL') or 'https://api.minimax.cn/anthropic').strip(),
                           max_tokens=token_budget("AGENT_CHAT_MAX_TOKENS", 4096), timeout=60, max_retries=max_retries)
 
 
 def build_agent(knowledge, sessions):
-    model = chat_model()
+    models = settings()
+    model = chat_model(name=models['chat'])
+    summary = model if models['summary']==models['chat'] else chat_model(name=models['summary'])
+    blog = model if models['blog']==models['chat'] else chat_model(name=models['blog'])
     policies = Policies(knowledge.path.parent / "policies.sqlite3")
-    return create_agent(model=model, tools=[*benefits_tool(policies), *build_knowledge_tools(knowledge), *build_image_tools(ImageStore(knowledge.path.parent, sessions)), blog_taxonomy, make_publish_tool(model, knowledge.path.parent), *([web_search] if search_enabled() else [])],
-                        middleware=build_middleware(model, lifecycle_logs=False, policies=policies),
+    return create_agent(model=model, tools=[*benefits_tool(policies), *build_knowledge_tools(knowledge), *build_image_tools(ImageStore(knowledge.path.parent, sessions)), blog_taxonomy, make_publish_tool(blog, knowledge.path.parent), *([web_search] if search_enabled() else [])],
+                        middleware=build_middleware(model, lifecycle_logs=False, policies=policies, summary_model=summary),
                         context_schema=AuthContext, checkpointer=sessions.checkpointer)
 
 
@@ -48,6 +52,10 @@ class AgentService:
         self._agent = None
         from threading import Lock
         self._agent_lock = Lock()
+
+    def reset_models(self):
+        with self._agent_lock:
+            self._agent = None
 
     @property
     def agent(self):

@@ -35,10 +35,10 @@ async def call_voice(endpoint: str, **options) -> dict:
             result = response.json()
         if not isinstance(result, dict) or (result.get("base_resp") or {}).get("status_code", 0) or result.get("error"):
             raise ValueError
-        record(feature,result.get("usage"))
+        record(feature,result.get("usage"),model=(options.get("json") or options.get("data"))["model"])
         return result
     except (httpx.HTTPError, ValueError, TypeError) as error:
-        record(feature,error=error)
+        record(feature,error=error,model=(options.get("json") or options.get("data"))["model"])
         raise HTTPException(502, "MiniMax 语音调用失败，请检查网络、语音权限和额度。") from error
 
 
@@ -53,8 +53,9 @@ async def transcribe(audio: bytes) -> str:
 
 
 async def narrate(text: str) -> bytes:
+    from evan_agent.model_settings import settings
     result = await call_voice("t2a_v2", json={
-        "model": "speech-2.8-turbo", "text": text, "stream": False,
+        "model": settings()["voice"], "text": text, "stream": False,
         "voice_setting": {"voice_id": os.getenv("MINIMAX_VOICE_ID") or "male-qn-qingse"},
         "audio_setting": {"format": "mp3", "sample_rate": 32000, "bitrate": 128000, "channel": 1},
     })

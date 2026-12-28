@@ -38,7 +38,7 @@ async def compile_pages(model, rows, checkpoint=None, save=None):
              'index（输入编号，从0开始）、quote（该编号中可逐字定位的连续原文）。没有事实则返回 []。'),
             ('human', json.dumps([{'index':i,'text':t} for i,(_,t) in enumerate(batch)],ensure_ascii=False)),
         ])
-        record('档案 Wiki',getattr(response,'usage_metadata',None))
+        record('档案 Wiki',getattr(response,'usage_metadata',None),model=getattr(model,'model',None))
         raw = response.text.strip()
         raw = re.sub(r'^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$', '',raw)
         entries = json.loads(raw)
@@ -93,9 +93,13 @@ async def compile_one(path, model):
 
 async def maintain_wiki(path):
     from evan_agent.service import chat_model
-    model = chat_model(max_retries=0)
+    from evan_agent.model_settings import settings
+    model = None
     while True:
         try:
+            selected = settings()['wiki']
+            if model is None or model.model != selected:
+                model = chat_model(max_retries=0,name=selected)
             if await compile_one(path,model):
                 continue
         except sqlite3.Error as error:

@@ -26,7 +26,7 @@ class UsageTests(unittest.IsolatedAsyncioTestCase):
             await compile_one(store.path,model)
             self.assertFalse(await compile_one(store.path,model))
             self.assertEqual(model.ainvoke.await_count,2)
-            meter.assert_any_call('档案 Wiki',{'total_tokens':5})
+            meter.assert_any_call('档案 Wiki',{'total_tokens':5},model=None)
             self.assertEqual(store.paused_wiki(owner)[0]['completed'],1)
             with self.assertRaises(PermissionError):
                 store.resume_wiki(AuthContext.guest(),key)

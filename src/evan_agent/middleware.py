@@ -206,7 +206,7 @@ class AuditedSummarizationMiddleware(SummarizationMiddleware):
                          keep=("messages", settings.summary_keep_messages))
         self.writer = writer
         from evan_agent.usage import Meter
-        self._summary_model = self._summary_model.with_config(callbacks=[Meter('对话摘要')])
+        self._summary_model = self._summary_model.with_config(callbacks=[Meter('对话摘要', configured_model_name(model))])
         self.emergency_tokens = max(24000, settings.summary_tokens * 4)
 
     def _record(self, state, runtime, started, update=None, error=None):
@@ -257,7 +257,7 @@ class AuditedSummarizationMiddleware(SummarizationMiddleware):
 
 
 def build_middleware(model, settings: MiddlewareSettings | None = None,
-                     writer: AuditWriter | None = None, *, lifecycle_logs: bool = True, policies=None) -> list[AgentMiddleware]:
+                     writer: AuditWriter | None = None, *, lifecycle_logs: bool = True, policies=None, summary_model=None) -> list[AgentMiddleware]:
     """统一装配顺序，测试可传入临时日志目录及小阈值。"""
     settings = settings or MiddlewareSettings.from_env()
     writer = writer or AuditWriter()
@@ -267,7 +267,7 @@ def build_middleware(model, settings: MiddlewareSettings | None = None,
         PersonaMiddleware(policies),
         # before_model 正序：先检查上限，避免达到上限后继续付费生成摘要。
         ModelCallLimitMiddleware(run_limit=settings.model_run_limit, exit_behavior="end"),
-        AuditedSummarizationMiddleware(model, writer, settings),
+        AuditedSummarizationMiddleware(summary_model or model, writer, settings),
         HumanInTheLoopMiddleware(
             interrupt_on={
                 "save_personal_memory": {"allowed_decisions": ["approve", "edit", "reject"]},

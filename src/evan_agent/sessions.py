@@ -4,7 +4,6 @@
 模型输入不承担权限校验，所有历史读取与写入都在此模块检查身份。
 """
 
-import os
 import re
 from copy import deepcopy
 from contextlib import closing
@@ -369,7 +368,8 @@ class SessionStore:
                 prompt.strip(),
             )
             if model_query:
-                model_name = (os.getenv("MODEL") or "MiniMax-M4").strip()
+                from evan_agent.model_settings import settings
+                model_name = settings()['chat']
                 answer = f"我当前配置的语言模型是 {model_name}。"
                 result = {"messages": [*value["messages"], AIMessage(content=answer)]}
                 if streaming:
