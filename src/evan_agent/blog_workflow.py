@@ -52,7 +52,13 @@ def complete_section(model, system, source, budget, check):
     parts = []
     for _ in range(3):
         check()
-        result = model.bind(max_tokens=budget).invoke(messages)
+        from evan_agent.usage import record
+        try:
+            result = model.bind(max_tokens=budget).invoke(messages)
+        except Exception as error:
+            record('博客写作与翻译',error=error)
+            raise
+        record('博客写作与翻译',getattr(result,'usage_metadata',None))
         text = result.text
         reason = result.response_metadata.get('stop_reason')
         if reason == 'end_turn' and text.rstrip().endswith(_END):

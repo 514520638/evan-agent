@@ -76,9 +76,12 @@ class Policies:
                 db.execute('ALTER TABLE policies ADD COLUMN wiki_revision INTEGER NOT NULL DEFAULT 0')
                 db.execute('ALTER TABLE policies ADD COLUMN wiki_json TEXT')
                 db.execute('ALTER TABLE policies ADD COLUMN wiki_retry INTEGER NOT NULL DEFAULT 0')
+            if 'wiki_progress' not in columns:
+                db.execute('ALTER TABLE policies ADD COLUMN wiki_progress TEXT')
+                db.execute('DROP TRIGGER IF EXISTS archive_wiki_dirty')
             db.execute("""CREATE TRIGGER IF NOT EXISTS archive_wiki_dirty AFTER UPDATE OF
                 passages,title,note,state,category,insurer,effective_on,expires_on ON policies
-                BEGIN UPDATE policies SET wiki_revision=wiki_revision+1,wiki_json=NULL,wiki_retry=0 WHERE id=NEW.id; END""")
+                BEGIN UPDATE policies SET wiki_revision=wiki_revision+1,wiki_json=NULL,wiki_retry=0,wiki_progress=NULL WHERE id=NEW.id; END""")
             for field in ('updated_at','effective_on','expires_on','insurer','category'):
                 if field not in columns:
                     db.execute(f'ALTER TABLE policies ADD COLUMN {field} TEXT')
@@ -279,6 +282,17 @@ class Policies:
         with closing(private_connection(self.path)) as db,db:
             removed=db.execute('DELETE FROM policies WHERE id=?',(key,)).rowcount
         if removed:(self.originals/key).unlink(missing_ok=True)
+
+    def paused_wiki(self,user):
+        require_owner(user)
+        with closing(private_connection(self.path)) as db:
+            return [dict(id=key,title=title,completed=json.loads(progress)['next'] if progress else 0)
+                    for key,title,progress in db.execute("SELECT id,title,wiki_progress FROM policies WHERE wiki_retry>0 AND wiki_json IS NULL AND state='confirmed'")]
+
+    def resume_wiki(self,user,key):
+        require_owner(user)
+        with closing(private_connection(self.path)) as db,db:
+            return bool(db.execute("UPDATE policies SET wiki_retry=0 WHERE id=? AND wiki_retry>0 AND wiki_json IS NULL AND state='confirmed'",(key,)).rowcount)
 
     def wiki_topics(self,user,query=''):
         """按请求身份从可见来源组装主题；不缓存已混合权限的摘要。"""

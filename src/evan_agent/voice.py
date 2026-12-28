@@ -22,6 +22,8 @@ def validate_recording(audio: bytes) -> None:
 
 async def call_voice(endpoint: str, **options) -> dict:
     """订阅 Key 和独立语音 Key 都只在服务端使用。"""
+    from evan_agent.usage import record
+    feature = '语音识别' if endpoint == 'speech_to_text' else '语音朗读'
     key = os.getenv("MINIMAX_VOICE_API_KEY") or os.getenv("MINIMAX_API_KEY")
     if not key:
         raise HTTPException(503, "尚未配置 MiniMax 语音密钥。")
@@ -33,8 +35,10 @@ async def call_voice(endpoint: str, **options) -> dict:
             result = response.json()
         if not isinstance(result, dict) or (result.get("base_resp") or {}).get("status_code", 0) or result.get("error"):
             raise ValueError
+        record(feature,result.get("usage"))
         return result
     except (httpx.HTTPError, ValueError, TypeError) as error:
+        record(feature,error=error)
         raise HTTPException(502, "MiniMax 语音调用失败，请检查网络、语音权限和额度。") from error
 
 

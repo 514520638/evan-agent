@@ -65,6 +65,8 @@ def web_search_request(query: str) -> dict:
                 data = response.json()
                 if data.get('error') or data.get('base_resp', {}).get('status_code', 0):
                     raise ValueError('search provider error')
+                from evan_agent.usage import record
+                record('联网搜索',data.get('usage'))
                 blocks = data.get('content', [])
                 usage.append({k: v for k, v in data.get('usage', {}).items()
                               if k in ('input_tokens', 'output_tokens') and type(v) is int})
@@ -96,7 +98,9 @@ def web_search_request(query: str) -> dict:
                 # 保留完整块继续供应商协议；达到本地轮数上限时明确标记结果不完整。
                 messages.append({'role': 'assistant', 'content': blocks})
         return {'status': 'partial', 'results': results, 'usage': usage, 'server_search_calls': calls}
-    except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
+    except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError) as error:
+        from evan_agent.usage import record
+        record('联网搜索',error=error)
         # 不返回异常正文，避免凭据或供应商内部信息进入聊天。
         return {'status': 'partial' if results else 'unavailable', 'results': results,
                 'message': '联网搜索未完整完成，请明确说明限制，不要编造最新消息。'}

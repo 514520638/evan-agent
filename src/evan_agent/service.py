@@ -18,7 +18,7 @@ from evan_agent.images import ImageStore, build_image_tools
 from evan_agent.web_search import web_search, search_enabled
 
 
-def chat_model():
+def chat_model(*,max_retries=1):
     """终端与 HTTP 共用模型、工具、中间件和 checkpoint 装配。"""
     key = os.getenv('MINIMAX_API_KEY', '').strip()
     if not key or key == 'your-minimax-key-here':
@@ -26,7 +26,7 @@ def chat_model():
     name = (os.getenv('MODEL') or 'MiniMax-M4').strip()
     return ChatAnthropic(model=name, api_key=key,
                           base_url=(os.getenv('MINIMAX_BASE_URL') or 'https://api.minimax.cn/anthropic').strip(),
-                          max_tokens=token_budget("AGENT_CHAT_MAX_TOKENS", 4096), timeout=60, max_retries=1)
+                          max_tokens=token_budget("AGENT_CHAT_MAX_TOKENS", 4096), timeout=60, max_retries=max_retries)
 
 
 def build_agent(knowledge, sessions):

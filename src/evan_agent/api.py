@@ -519,6 +519,20 @@ def create_app(service=None):
     policies = Policies(service.knowledge.path.parent / 'policies.sqlite3')
     document_slot = BoundedSemaphore(1)
 
+    @app.get(PREFIX + '/usage')
+    def usage_report(request: Request, days: Literal['1','7','30']='7'):
+        from evan_agent.usage import report, quota
+        user=identity(request)
+        require_owner(user)
+        throttle(request,'usage',20)
+        return {**report(int(days)), 'quota':quota(), 'paused':policies.paused_wiki(user)}
+
+    @app.post(PREFIX + '/usage/wiki/{key}/resume')
+    def retry_wiki(key: str, request: Request):
+        if not policies.resume_wiki(identity(request),key):
+            raise HTTPException(409,'任务状态已经改变，请刷新。')
+        return {'status':'queued'}
+
     @app.get(PREFIX + '/policies/wiki')
     def archive_wiki(request: Request):
         user=identity(request)

@@ -78,6 +78,18 @@ class ImageStore:
 
 
 def provider_request(path, payload, limit):
+    from evan_agent.usage import record
+    feature = 'Agent 生图' if 'images/' in path else '图片分析'
+    try:
+        response = _provider_request(path,payload,limit)
+    except Exception as error:
+        record(feature,error=error)
+        raise
+    record(feature,response.get('usage'))
+    return response
+
+
+def _provider_request(path, payload, limit):
     """有界接收供应商响应，限制 Base64 生图响应大小。"""
     base = os.getenv('MINIMAX_BASE_URL', 'https://api.minimax.cn/anthropic').removesuffix('/').removesuffix('/anthropic')
     key = os.getenv('MINIMAX_API_KEY', '')

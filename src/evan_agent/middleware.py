@@ -205,11 +205,13 @@ class AuditedSummarizationMiddleware(SummarizationMiddleware):
         super().__init__(model=model, trigger=("tokens", settings.summary_tokens),
                          keep=("messages", settings.summary_keep_messages))
         self.writer = writer
+        from evan_agent.usage import Meter
+        self._summary_model = self._summary_model.with_config(callbacks=[Meter('对话摘要')])
         self.emergency_tokens = max(24000, settings.summary_tokens * 4)
 
     def _record(self, state, runtime, started, update=None, error=None):
         if update is not None or error is not None:
-            metadata = {"duration_ms": round((perf_counter() - started) * 1000), "usage": None}
+            metadata = {"duration_ms": round((perf_counter() - started) * 1000), "usage": None, "metered": True}
             if error is not None:
                 metadata["error_type"] = type(error).__name__
             else:
