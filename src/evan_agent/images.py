@@ -80,13 +80,17 @@ class ImageStore:
 
 def provider_request(path, payload, limit):
     from evan_agent.usage import record
+    from evan_agent import monitor
+    monitor.budget()
+    started = time.monotonic()
     feature = {'/v1/images/generations':'Agent 生图','/v1/images/edits':'Agent 修图'}.get(path,'图片分析')
     try:
         response = _provider_request(path,payload,limit)
     except Exception as error:
         record(feature,error=error,model=payload['model'])
         raise
-    record(feature,response.get('usage'),model=payload['model'])
+    record(feature,response.get('usage'),model=payload['model'],duration_ms=round((time.monotonic()-started)*1000),references=len(payload.get('images',[])),
+           dimensions=payload.get('size') or payload.get('area'),query=monitor.brief(payload.get('prompt','')))
     return response
 
 

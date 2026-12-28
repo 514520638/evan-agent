@@ -286,8 +286,14 @@ class Policies:
     def paused_wiki(self,user):
         require_owner(user)
         with closing(private_connection(self.path)) as db:
-            return [dict(id=key,title=title,completed=json.loads(progress)['next'] if progress else 0)
-                    for key,title,progress in db.execute("SELECT id,title,wiki_progress FROM policies WHERE wiki_retry>0 AND wiki_json IS NULL AND state='confirmed'")]
+            return [dict(id=key,title=title,trace=f'{key}-{revision}',completed=json.loads(progress)['next'] if progress else 0)
+                    for key,title,progress,revision in db.execute("SELECT id,title,wiki_progress,wiki_revision FROM policies WHERE wiki_retry>0 AND wiki_json IS NULL AND state='confirmed'")]
+
+    def cancel_wiki(self,user,key):
+        require_owner(user)
+        with closing(private_connection(self.path)) as db,db:
+            return bool(db.execute("""UPDATE policies SET wiki_retry=-1,wiki_progress=NULL,wiki_revision=wiki_revision+1
+                WHERE id=? AND wiki_retry>0 AND wiki_json IS NULL""",(key,)).rowcount)
 
     def resume_wiki(self,user,key):
         require_owner(user)
@@ -366,6 +372,10 @@ class Policies:
                 hits.append((100,dict(id=card['id'],policy=card['policy'],source=card['source'],
                                       excerpt=card['excerpt'],topic=name,wiki_summary=card['summary'])))
         hits.sort(key=lambda pair:-pair[0])
+        from evan_agent import monitor
+        ctx=monitor.current.get()
+        if ctx and hits:
+            ctx['archive_hits'] = [f"{monitor.brief(h['policy'])} · {h['source']} · 排序分 {score}" for score,h in hits[:6]]
         return {'matches':[h for _,h in hits[:12]],'total_candidates':len({hit['id'] for _,hit in hits})}
 
 

@@ -5,6 +5,7 @@ import logging
 import re
 from threading import Event, Thread
 
+from evan_agent.monitor import maintain
 from evan_agent.retrieval import Retriever
 from evan_agent.images import ImageStore
 from evan_agent.guest_questions import GuestQuestions
@@ -43,7 +44,8 @@ class Maintenance:
 
     def sweep(self):
         # 独立捕获错误，日志删除失败不能阻止会话到期清理。
-        tasks = [('questions', lambda: GuestQuestions(self.knowledge.path.parent / 'guest_questions.sqlite3').cleanup()),
+        tasks = [('reports', lambda: maintain(self.knowledge.path.parent)),
+                 ('questions', lambda: GuestQuestions(self.knowledge.path.parent / 'guest_questions.sqlite3').cleanup()),
                  ('sessions', self.sessions.cleanup_expired),
                  ('images', lambda: ImageStore(self.knowledge.path.parent, self.sessions.conversations).cleanup()),
                  ('vectors', lambda: Retriever(self.knowledge)),

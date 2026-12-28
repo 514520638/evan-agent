@@ -6,6 +6,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from anthropic import APIError
 
+from evan_agent import monitor
 from evan_agent.auth import AuthContext, AuthenticationError, AuthStore, read_password
 from evan_agent.sessions import SessionStore
 from evan_agent.conversation_db import DEFAULT_SESSION_DB
@@ -145,8 +146,9 @@ def main() -> None:
             output = StreamingPrinter()
             try:
                 # 流式显示主模型文本；完整消息仍在整轮成功后写入当前会话。
-                answer = sessions.invoke(service.agent, identity, conversation_id, prompt, reviewer=MemoryReviewer(knowledge), on_text=output.write, on_message=output.new_message)
-            except ReviewCancelled as error:
+                with monitor.trace(knowledge.path.parent,identity.role,prompt,actor=identity.session_id):
+                    answer = sessions.invoke(service.agent, identity, conversation_id, prompt, reviewer=MemoryReviewer(knowledge), on_text=output.write, on_message=output.new_message)
+            except (ReviewCancelled, monitor.BudgetReached) as error:
                 output.finish()
                 print(error)
                 continue

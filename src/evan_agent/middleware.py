@@ -17,6 +17,7 @@ from langchain.agents.middleware import (
 )
 from typing_extensions import NotRequired
 
+from evan_agent import monitor
 from evan_agent.lifecycle import LifecycleMiddleware
 from evan_agent.persona import PersonaMiddleware, configured_model_name
 
@@ -72,6 +73,14 @@ class AuditWriter:
             **metadata,
         }
         # 只接收本模块构造的元数据；不序列化 state、context 或 request 本身。
+        if monitor.current.get():
+            record["trace_id"] = monitor.current.get()["trace"]
+            try:
+                monitor.capture(record)
+            except (OSError, monitor.sqlite3.Error, ValueError, TypeError):
+                warnings.warn("无法保存本次用量明细", RuntimeWarning)
+        for sensitive in ("hits","query","chapter","source"):
+            record.pop(sensitive,None)
         line = json.dumps(record, ensure_ascii=False) + "\n"
         with self._lock:
             try:
@@ -134,6 +143,12 @@ class AuditMiddleware(AgentMiddleware):
 
     def _event(self, kind, request, started, response=None, error=None):
         metadata = {"duration_ms": round((perf_counter() - started) * 1000)}
+        if kind == "tool":
+            metadata["tool"] = request.tool_call.get("name")
+            tool_meta = getattr(getattr(request, "tool", None), "metadata", None) or {}
+            server = tool_meta.get("mcp_server_name") or tool_meta.get("mcp_server")
+            if isinstance(server, str) or (metadata["tool"] or "").startswith("mcp_"):
+                metadata["mcp"] = monitor.brief(server or "本地 MCP")
         if kind == "model":
             metadata["requested_model"] = configured_model_name(request.model)
             reported = []
@@ -156,6 +171,7 @@ class AuditMiddleware(AgentMiddleware):
     def wrap_model_call(self, request, handler):
         started = perf_counter()
         try:
+            monitor.budget()
             response = handler(request)
         except Exception as error:
             self._event("model", request, started, error=error)
@@ -166,6 +182,7 @@ class AuditMiddleware(AgentMiddleware):
     async def awrap_model_call(self, request, handler):
         started = perf_counter()
         try:
+            monitor.budget()
             response = await handler(request)
         except Exception as error:
             self._event("model", request, started, error=error)
@@ -215,9 +232,12 @@ class AuditedSummarizationMiddleware(SummarizationMiddleware):
             if error is not None:
                 metadata["error_type"] = type(error).__name__
             else:
+                metadata["trigger"] = "新一轮达到摘要阈值" if state["messages"][-1].type=="human" else "长上下文应急压缩"
                 metadata["messages_before"] = len(state["messages"])
                 # 官方返回列表的第一项是清空历史的 RemoveMessage 指令。
                 metadata["messages_after"] = len(update["messages"]) - 1
+                metadata["before_tokens"] = self.token_counter(state["messages"])
+                metadata["after_tokens"] = self.token_counter(update["messages"][1:])
             self.writer.write("summary.error" if error is not None else "summary.end",
                               state, runtime.context, **metadata)
 
@@ -236,6 +256,7 @@ class AuditedSummarizationMiddleware(SummarizationMiddleware):
             return None
         started = perf_counter()
         try:
+            monitor.budget()
             update = super().before_model(state, runtime)
         except Exception as error:
             self._record(state, runtime, started, error=error)
@@ -248,6 +269,7 @@ class AuditedSummarizationMiddleware(SummarizationMiddleware):
             return None
         started = perf_counter()
         try:
+            monitor.budget()
             update = await super().abefore_model(state, runtime)
         except Exception as error:
             self._record(state, runtime, started, error=error)

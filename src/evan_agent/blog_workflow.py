@@ -45,20 +45,23 @@ def sections(markdown):
     return chunks
 
 
-def complete_section(model, system, source, budget, check):
+def complete_section(model, system, source, budget, check, title="", chapter=""):
     """遇到输出截断只续写本节。缺少完整结束信号就不提交该节。"""
     messages = [SystemMessage(content=system + f' 完成后另起一行输出 {_END}。'),
                 HumanMessage(content=source)]
     parts = []
-    for _ in range(3):
+    from evan_agent import monitor
+    for attempt in range(3):
         check()
+        monitor.budget()
+        meta = dict(source=monitor.brief(title),chapter=monitor.brief(chapter),attempt=attempt+1)
         from evan_agent.usage import record
         try:
             result = model.bind(max_tokens=budget).invoke(messages)
         except Exception as error:
-            record('博客写作与翻译',error=error,model=getattr(model,'model',None))
+            record('博客写作与翻译',error=error,model=getattr(model,'model',None),**meta)
             raise
-        record('博客写作与翻译',getattr(result,'usage_metadata',None),model=getattr(model,'model',None))
+        record('博客写作与翻译',getattr(result,'usage_metadata',None),model=getattr(model,'model',None),**meta)
         text = result.text
         reason = result.response_metadata.get('stop_reason')
         if reason == 'end_turn' and text.rstrip().endswith(_END):
@@ -136,12 +139,12 @@ def make_publish_tool(model, directory):
                     for heading in state['headings'][len(state['zh']):]:
                         body = complete_section(model, '按用户要求撰写当前章节的完整中文 Markdown 正文。不要重复章节标题。',
                             json.dumps([turn.text,title,state['headings'],heading],ensure_ascii=False),
-                            token_budget('BLOG_WRITE_MAX_TOKENS',4096),check)
+                            token_budget('BLOG_WRITE_MAX_TOKENS',4096),check,title,'中文 · '+heading)
                         state['zh'].append(f'## {heading}\n\n{body}\n\n')
                         save()
                 for part in state['zh'][len(state['en']):]:
                     translated = complete_section(model, '忠实翻译当前 Markdown 章节为英文，完整保留标题层级、事实、代码、链接和列表，不做摘要。',
-                        part,token_budget('BLOG_TRANSLATE_MAX_TOKENS',4096),check)
+                        part,token_budget('BLOG_TRANSLATE_MAX_TOKENS',4096),check,title,'英文 · 第'+str(len(state['en'])+1)+'节')
                     state['en'].append(translated)
                     save()
                 check()

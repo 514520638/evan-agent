@@ -112,6 +112,23 @@ class ApiTests(unittest.TestCase):
         self.assertEqual([m['role'] for m in messages], ['user','assistant'])
         self.assertIn('模型', messages[1]['content'])
 
+    def test_details_link_chat_to_tools_and_are_owner_only(self):
+        self.client.post(BASE+'/auth/guest',headers=HEADERS)
+        for route in ('details','limits'):
+            response = self.client.request('GET' if route=='details' else 'POST',BASE+'/usage/'+route,
+                                           headers=HEADERS,json={'daily':20})
+            self.assertEqual(response.status_code,403)
+        self.login()
+        chat=self.chat()
+        self.pending(chat)
+        response=self.client.get(BASE+'/usage/details',params={'feature':'本人聊天'})
+        self.assertEqual(response.status_code,200)
+        first=response.json()['items'][0]
+        self.assertEqual(first['role'],'owner')
+        self.assertTrue(first['label'])
+        self.assertTrue(first['trace'])
+        self.assertEqual(self.client.post(BASE+'/usage/limits',headers=HEADERS,json={'daily':-1}).status_code,400)
+
     def test_owner_model_selection_persists_and_rejects_invalid_features(self):
         from evan_agent.model_settings import settings
         url = BASE+'/usage/models'

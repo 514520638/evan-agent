@@ -41,10 +41,11 @@ class GuestQuestions:
         enabled = os.getenv('GUEST_GEO_ENABLED', 'true').lower() == 'true'
         status = 'pending' if public_ip and enabled else 'unknown'
         with closing(private_connection(self.path)) as db, db:
-            db.execute('INSERT INTO guest_questions(created_at,question,client_ip,geo_status) VALUES (?,?,?,?)',
+            cursor = db.execute('INSERT INTO guest_questions(created_at,question,client_ip,geo_status) VALUES (?,?,?,?)',
                        (datetime.now(timezone.utc).isoformat(), question[:12000], public_ip if status == 'pending' else None, status))
             db.execute('DELETE FROM guest_questions WHERE id NOT IN (SELECT id FROM guest_questions ORDER BY id DESC LIMIT 20000)')
         self.cleanup()
+        return cursor.lastrowid
 
     def resolve_one(self):
         """仅向固定 HTTPS 服务发送公网 IP，不发送问题、Cookie 或身份信息。"""

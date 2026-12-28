@@ -460,6 +460,13 @@ class SessionStore:
                         "first_text_ms": first_text_ms,
                         "total_ms": round((perf_counter() - response_started) * 1000),
                     }
+                    from evan_agent import monitor
+                    if monitor.current.get():
+                        timings = item.operation['timings']
+                        try:
+                            monitor.capture(dict(event='turn.end',duration_ms=timings['total_ms'],first_text_ms=first_text_ms))
+                        except (OSError, monitor.sqlite3.Error):
+                            pass
                     event = {"type": "done", "answer": display_text(last.text), "writes": deepcopy(item.operation["writes"])}
                     transcript.extend([{'role':'user','content':original}, {'role':'assistant','content':event['answer']}])
                     item.transcript = transcript

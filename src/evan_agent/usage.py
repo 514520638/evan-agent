@@ -7,6 +7,7 @@ import os
 import httpx
 from langchain_core.callbacks import BaseCallbackHandler
 
+from evan_agent.monitor import estimate
 from evan_agent.middleware import AuditWriter, DEFAULT_AUDIT_DIR
 
 writer = AuditWriter()
@@ -52,6 +53,8 @@ def report(days, directory=DEFAULT_AUDIT_DIR):
                         event = item['event']
                         if event in ('model.end','model.error'):
                             feature = '本人聊天' if item.get('role')=='owner' else '访客聊天'
+                        elif event in ('tool.end','tool.error') and item.get('mcp'):
+                            feature = 'MCP 工具'
                         elif event in ('usage.end','usage.error'):
                             feature = item['feature']
                         elif event in ('summary.end','summary.error') and not item.get('metered'):
@@ -61,18 +64,28 @@ def report(days, directory=DEFAULT_AUDIT_DIR):
                         error = item.get('error_type') or ''
                         model = item.get('model') or item.get('requested_model') or '历史未记录'
                         key = (date,feature,error,model)
-                        row = rows.setdefault(key,dict(date=date,feature=feature,model=model,error=error,calls=0,unknown=0,images=0,imageInput=0,
+                        row = rows.setdefault(key,dict(date=date,feature=feature,model=model,error=error,calls=0,unknown=0,images=0,imageInput=0,cost=0,priced=0,
                                                        input=0,output=0,total=0,failed=0))
                         row['calls'] += 1
                         row['failed'] += int(event.endswith('.error'))
                         usage = item.get('usage') or {}
                         row['images'] += int(usage.get('generated_images') or 0)
                         row['imageInput'] += int((usage.get('input_tokens_details') or {}).get('image_tokens') or 0)
+                        if item.get('seconds') or item.get('characters') and model.startswith('speech-'):
+                            price=estimate(model,0,0,item)
+                            if price is not None:
+                                row['cost']+=price
+                                row['priced']+=1
                         if not any(usage.get(k) is not None for k in ('input_tokens','output_tokens','total_tokens','prompt_tokens','completion_tokens')):
                             row['unknown'] += 1
                             continue
                         incoming = int(usage.get('input_tokens',usage.get('prompt_tokens')) or 0)
                         outgoing = int(usage.get('output_tokens',usage.get('completion_tokens')) or 0)
+                        if 'input_tokens' in usage and 'output_tokens' in usage:
+                            price=estimate(model,incoming,outgoing,{'imageInput':(usage.get('input_tokens_details') or {}).get('image_tokens',0)})
+                            if price is not None:
+                                row['cost']+=price
+                                row['priced']+=1
                         row['input'] += incoming
                         row['output'] += outgoing
                         row['total'] += int(usage.get('total_tokens') or incoming+outgoing)

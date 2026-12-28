@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 import os
+import time
 import re
 from urllib.parse import urlsplit
 
@@ -53,7 +54,10 @@ def web_search_request(query: str) -> dict:
     try:
         # 直接读取 JSON，避免供应商搜索结果字段与 Anthropic SDK 类型不完全一致的警告。
         with httpx.Client(timeout=httpx.Timeout(60, connect=10)) as client:
-            for _ in range(2):
+            from evan_agent import monitor
+            for attempt in range(2):
+                monitor.budget()
+                started = time.monotonic()
                 response = client.post(base + '/v1/messages', headers={
                     'x-api-key': key, 'anthropic-version': '2023-06-01',
                 }, json={
@@ -68,7 +72,9 @@ def web_search_request(query: str) -> dict:
                 if data.get('error') or data.get('base_resp', {}).get('status_code', 0):
                     raise ValueError('search provider error')
                 from evan_agent.usage import record
-                record('联网搜索',data.get('usage'),model=model)
+                record('联网搜索',data.get('usage'),model=model,query=monitor.brief(query),attempt=attempt+1,
+                       duration_ms=round((time.monotonic()-started)*1000),
+                       results=sum(len(b.get('content',[])) for b in data.get('content',[]) if b.get('type')=='web_search_tool_result'))
                 blocks = data.get('content', [])
                 usage.append({k: v for k, v in data.get('usage', {}).items()
                               if k in ('input_tokens', 'output_tokens') and type(v) is int})

@@ -3,7 +3,7 @@
 默认监听 127.0.0.1:8001。当前会话和 checkpoint 使用 SQLite，仍为单进程，不能启用多个 worker。
 """
 
-from datetime import date
+from datetime import date, datetime, timedelta
 from dataclasses import asdict, replace
 from contextlib import asynccontextmanager
 import json
@@ -23,7 +23,7 @@ from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from evan_agent.reply_stream import ReplyStream
-from evan_agent import voice
+from evan_agent import monitor, voice
 from evan_agent.blog_identity import BlogIdentity
 from evan_agent.guest_questions import GuestQuestions
 from evan_agent.auth import AuthContext, AuthenticationError, require_owner
@@ -334,12 +334,18 @@ def create_app(service=None):
         def encode(event):
             return f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
         async def generate():
+            with monitor.trace(service.knowledge.path.parent, user.role, kwargs.get('prompt') or '审批处理',
+                               actor=user.session_id):
+                async for frame in execute():
+                    yield frame
+
+        async def execute():
             if not capacity.acquire(blocking=False):
                 yield encode({'type': 'error', 'code': 'busy', 'message': '当前请求较多，请稍后再试。'})
                 return
             if not user.is_owner and kwargs.get('prompt') and not kwargs.get('retry_of'):
                 try:
-                    await anyio.to_thread.run_sync(questions.add, kwargs['prompt'].split('\n\n![上传的图片]')[0], request.client.host if request.client else None)
+                    monitor.current.get()['question'] = await anyio.to_thread.run_sync(questions.add, kwargs['prompt'].split('\n\n![上传的图片]')[0], request.client.host if request.client else None)
                 except Exception:
                     capacity.release()
                     yield encode({'type': 'error', 'code': 'storage', 'message': '消息保存暂不可用，请稍后重试。'})
@@ -379,6 +385,8 @@ def create_app(service=None):
                 code = 'unauthorized' if isinstance(error, PermissionError) else 'conflict' if isinstance(error, SessionBusyError) else 'agent_error'
                 # 不把服务端堆栈、模型异常原文或密钥发送到浏览器。
                 detail = '请求未完成，请检查身份或待审批事项后重试。'
+                if isinstance(error,monitor.BudgetReached):
+                    code,detail='budget',str(error)
                 description = str(error).lower()
                 if getattr(error, 'status_code', None) == 413 or any(term in description for term in
                         ('context length', 'context window', 'input is too long', 'prompt is too long', 'maximum context', '上下文长度')):
@@ -400,7 +408,8 @@ def create_app(service=None):
 
     @app.post(PREFIX + '/conversations/{conversation_id}/voice/transcribe')
     async def transcribe(conversation_id: str, request: Request, preview: bool = False):
-        service.sessions.history(identity(request), conversation_id)
+        user = identity(request)
+        service.sessions.history(user, conversation_id)
         throttle(request, 'voice-preview' if preview else 'voice-input', 30 if preview else 12)
         if not voice_slots.acquire(blocking=False):
             raise HTTPException(429, '语音服务繁忙，请稍后再试。')
@@ -410,13 +419,15 @@ def create_app(service=None):
                 if len(content) + len(chunk) > 2_100_000:
                     raise HTTPException(413, '录音过长，请分段输入。')
                 content.extend(chunk)
-            return {'text': await voice.transcribe(bytes(content))}
+            with monitor.trace(service.knowledge.path.parent,user.role,'语音预览' if preview else '语音输入',actor=user.session_id):
+                return {'text': await voice.transcribe(bytes(content))}
         finally:
             voice_slots.release()
 
     @app.post(PREFIX + '/conversations/{conversation_id}/voice/read')
     async def read_reply(conversation_id: str, body: NarrationBody, request: Request):
-        history = service.sessions.visible_history(identity(request), conversation_id)
+        user = identity(request)
+        history = service.sessions.visible_history(user, conversation_id)
         # 仅朗读当前身份能查看的助手回复，禁止把接口当作任意文本配音服务。
         if not any(m['role'] == 'assistant' and body.text in m['content'] for m in history):
             raise HTTPException(404, '未找到可朗读的回复，请刷新会话。')
@@ -424,7 +435,8 @@ def create_app(service=None):
         if not voice_slots.acquire(blocking=False):
             raise HTTPException(429, '语音服务繁忙，请稍后再试。')
         try:
-            return Response(await voice.narrate(body.text), media_type='audio/mpeg')
+            with monitor.trace(service.knowledge.path.parent,user.role,'语音朗读',actor=user.session_id):
+                return Response(await voice.narrate(body.text), media_type='audio/mpeg')
         finally:
             voice_slots.release()
 
@@ -519,6 +531,25 @@ def create_app(service=None):
     policies = Policies(service.knowledge.path.parent / 'policies.sqlite3')
     document_slot = BoundedSemaphore(1)
 
+    @app.get(PREFIX + '/usage/details')
+    def usage_details(request: Request,feature: str='',days: Literal['1','7','30']='7',day: date|None=None,
+                      offset:int=0,trace_id:str=''):
+        require_owner(identity(request))
+        today=datetime.now(monitor.ZONE).date()
+        start=day or today-timedelta(days=int(days)-1)
+        return monitor.details(service.knowledge.path.parent,feature,str(start),str(day or today),max(0,offset),trace_id)
+
+    @app.post(PREFIX + '/usage/limits')
+    def save_limits(request: Request,changes:dict[str,int]):
+        require_owner(identity(request))
+        return monitor.configure(service.knowledge.path.parent,changes)
+
+    @app.post(PREFIX + '/usage/wiki/{key}/cancel')
+    def cancel_wiki(key:str,request:Request):
+        if not policies.cancel_wiki(identity(request),key):
+            raise HTTPException(409,'任务状态已变化')
+        return {'status':'cancelled'}
+
     @app.post(PREFIX + '/usage/models')
     def update_models(request: Request, changes: dict[str,str]):
         from evan_agent.model_settings import save_models
@@ -534,7 +565,14 @@ def create_app(service=None):
         require_owner(user)
         throttle(request,'usage',20)
         from evan_agent.model_settings import settings, OPTIONS
-        return {**report(int(days)), 'models':settings(), 'options':OPTIONS, 'quota':quota(), 'paused':policies.paused_wiki(user)}
+        root = service.knowledge.path.parent
+        paused = policies.paused_wiki(user)
+        for task in paused:
+            history = monitor.details(root,'','','',0,task['trace'])
+            task['total'] = history['total']
+            task['failed'] = history['failed']
+        return {'monitor':monitor.overview(root), **report(int(days)), 'models':settings(),
+                'options':OPTIONS, 'quota':quota(), 'paused':paused}
 
     @app.post(PREFIX + '/usage/wiki/{key}/resume')
     def retry_wiki(key: str, request: Request):

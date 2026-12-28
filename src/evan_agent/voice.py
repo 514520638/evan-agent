@@ -35,7 +35,9 @@ async def call_voice(endpoint: str, **options) -> dict:
             result = response.json()
         if not isinstance(result, dict) or (result.get("base_resp") or {}).get("status_code", 0) or result.get("error"):
             raise ValueError
-        record(feature,result.get("usage"),model=(options.get("json") or options.get("data"))["model"])
+        measurement = (dict(characters=len(options['json']['text']),voice=options['json']['voice_setting']['voice_id']) if 'json' in options
+                       else dict(seconds=round((len(options['files']['file'][1])-44)/32000,2)))
+        record(feature,result.get("usage"),**measurement,model=(options.get("json") or options.get("data"))["model"])
         return result
     except (httpx.HTTPError, ValueError, TypeError) as error:
         record(feature,error=error,model=(options.get("json") or options.get("data"))["model"])

@@ -90,12 +90,18 @@ class EmbeddingClient:
         result = []
         for start in range(0,len(texts),self.batch_size):
             batch = texts[start:start+self.batch_size]
+            from evan_agent.monitor import budget
+            budget()
             with httpx.Client(timeout=self.timeout) as client:
-                response = client.post(self.base+'/embeddings', headers=headers,
-                                       json={'model':self.model,'input':batch})
-                response.raise_for_status()
-                payload = response.json()
                 from evan_agent.usage import record
+                try:
+                    response = client.post(self.base+'/embeddings', headers=headers,
+                                           json={'model':self.model,'input':batch})
+                    response.raise_for_status()
+                    payload = response.json()
+                except (httpx.HTTPError, ValueError) as error:
+                    record('知识库向量化',error=error,model=self.model)
+                    raise
                 record('知识库向量化',payload.get('usage'),model=self.model)
                 data = sorted(payload['data'], key=lambda item:item['index'])
             if [item['index'] for item in data] != list(range(len(batch))):
@@ -278,6 +284,12 @@ class Retriever:
             try: latest=self.store.get_published(identity,entry.id)
             except LookupError: continue
             if latest.updated_at==entry.updated_at: results.append((latest,chunk))
+        from evan_agent import monitor
+        if monitor.current.get():
+            from evan_agent.usage import record
+            record('知识库检索',query=monitor.brief(query),results=len(results[:limit]),
+                   hits=[f'{entry.category} · {entry.id[:8]} · RRF {fused[i]:.4f}'
+                         for i in unique[offset:offset+limit] for entry,chunk in results if chunk.id==chunks[i].id])
         return results, {'mode':'hybrid' if reason is None else 'bm25','fallback_reason':reason,
                          'reranker':'mmr','embedding_model':self.embedder.model if reason is None else None}
 
